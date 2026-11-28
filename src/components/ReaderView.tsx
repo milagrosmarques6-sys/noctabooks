@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from 'react';
-import html2canvas from 'html2canvas';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -45,9 +44,11 @@ import type {
   NovelGlossaryTerm,
   ReadingBookmark,
   ReadingStreakState,
+  SavedQuoteCard,
   TextHighlight,
 } from '../types';
 import { ambientAudio, type AmbientMode } from '../utils/ambientAudio';
+import { QuoteCardEditorModal, type QuoteCardDraftInput } from './QuoteCardEditorModal';
 
 interface ReaderViewProps {
   novel: Novel;
@@ -84,6 +85,7 @@ interface ReaderViewProps {
   onVotePoll: (novelId: string, chapterId: string, optionId: string) => void;
   onOpenCharacterStudio: (novelId: string) => void;
   onReportChapter: (chapterId: string, chapterTitle: string) => void;
+  onSaveQuoteCard?: (card: SavedQuoteCard) => void;
 }
 
 type PaperTheme = 'dark' | 'burgundy' | 'parchment' | 'ivory';
@@ -125,6 +127,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onVotePoll,
   onOpenCharacterStudio,
   onReportChapter,
+  onSaveQuoteCard,
 }) => {
   const [chapterIndex, setChapterIndex] = useState(
     Math.min(initialChapterIndex, Math.max(0, novel.chapters.length - 1)),
@@ -207,13 +210,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [commentInput, setCommentInput] = useState('');
   const [commentIsSpoiler, setCommentIsSpoiler] = useState(false);
 
-  // Quote Share card modal + html2canvas ref
-  const [quoteToShare, setQuoteToShare] = useState<string | null>(null);
-  const [quoteImageUrl, setQuoteImageUrl] = useState<string | null>(null);
-  const [quoteImageBlob, setQuoteImageBlob] = useState<Blob | null>(null);
-  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
-  const [generatingQuoteImg, setGeneratingQuoteImg] = useState(false);
-  const quoteCardRef = useRef<HTMLDivElement>(null);
+  // Interactive Visual Quote Card Editor draft
+  const [quoteCardDraft, setQuoteCardDraft] = useState<QuoteCardDraftInput | null>(null);
   const immersiveScrollRef = useRef<HTMLDivElement>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const enteredNativeFullscreenRef = useRef(false);
@@ -653,11 +651,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (!sel || sel.isCollapsed) return;
     const text = sel.toString().trim();
     if (text.length < 3) return;
-    if (text.length > 320) {
+    if (text.length > 750) {
       sel.removeAllRanges();
       setSelectedQuote(null);
       showCopyGuardNotice(
-        'Para proteger los derechos de autor contra copia masiva, seleccioná una frase breve (máx. 320 caracteres) para subrayar o compartir cita.',
+        'Para proteger los derechos de autor contra copia masiva, seleccioná una frase, diálogo o párrafo (máx. 750 caracteres) para subrayar o crear tarjeta.',
       );
       return;
     }
@@ -715,86 +713,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setSelectedQuote(null);
   };
 
-  const handleGenerateQuoteCard = async () => {
+  const handleOpenQuoteCardEditor = () => {
     if (!selectedQuote) return;
-    setQuoteToShare(selectedQuote.text);
-    setQuoteImageUrl(null);
-    setQuoteImageBlob(null);
-    setShareFeedback(null);
-    setGeneratingQuoteImg(true);
+    const targetChapter =
+      novel.chapters.find((c) => c.id === selectedQuote.chapterId) ?? activeChapter;
+    const authorCredit = `${novel.authorName}${novel.coAuthorName ? ` & ${novel.coAuthorName}` : ''}`;
+    setQuoteCardDraft({
+      novelId: novel.id,
+      chapterId: targetChapter?.id,
+      quoteText: selectedQuote.text,
+      novelTitle: novel.title,
+      chapterTitle: targetChapter?.title ?? 'Capítulo',
+      authorName: authorCredit,
+    });
     window.getSelection()?.removeAllRanges();
     setSelectedQuote(null);
-
-    try {
-      if (document.fonts && document.fonts.ready) {
-        await document.fonts.ready;
-      }
-    } catch {
-      // ignore font wait fallback
-    }
-
-    setTimeout(async () => {
-      if (quoteCardRef.current) {
-        try {
-          const canvas = await html2canvas(quoteCardRef.current, {
-            scale: 3,
-            backgroundColor: '#0B090A',
-            useCORS: true,
-            logging: false,
-          });
-          const dataUrl = canvas.toDataURL('image/png');
-          setQuoteImageUrl(dataUrl);
-          canvas.toBlob((blob) => {
-            if (blob) {
-              setQuoteImageBlob(blob);
-            } else {
-              // Fallback convert dataUrl -> Blob
-              fetch(dataUrl)
-                .then((r) => r.blob())
-                .then((b) => setQuoteImageBlob(b))
-                .catch(() => {});
-            }
-          }, 'image/png');
-        } catch (err) {
-          console.error('Quote render error:', err);
-        } finally {
-          setGeneratingQuoteImg(false);
-        }
-      } else {
-        setGeneratingQuoteImg(false);
-      }
-    }, 180);
-  };
-
-  const handleNativeShareStory = async () => {
-    if (!quoteImageBlob) return;
-    setShareFeedback(null);
-    const pngFile = new File([quoteImageBlob], `cita-${novel.id}-historia.png`, {
-      type: 'image/png',
-    });
-
-    const nav = navigator as Navigator & {
-      canShare?: (data: ShareData) => boolean;
-      share?: (data: ShareData) => Promise<void>;
-    };
-
-    try {
-      if (nav.share && (!nav.canShare || nav.canShare({ files: [pngFile] }))) {
-        await nav.share({
-          files: [pngFile],
-        });
-        setShareFeedback('Imagen lista para subir directamente a tus Historias o Estado.');
-      } else {
-        setShareFeedback(
-          'Tu navegador de escritorio no permite compartir archivos directos; usá «Descargar imagen» para subirla.',
-        );
-      }
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      setShareFeedback(
-        'No se pudo abrir el menú de compartir del dispositivo. Podés usar «Descargar imagen».',
-      );
-    }
   };
 
   const renderGlossaryTokens = (plainText: string, keyPrefix: string): React.ReactNode => {
@@ -1328,11 +1261,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <span>Comentar frase</span>
                 </button>
                 <button
-                  onClick={handleGenerateQuoteCard}
+                  onClick={handleOpenQuoteCardEditor}
                   className="flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3 py-1.5 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C]"
                 >
                   <Share2 className="w-3.5 h-3.5" />
-                  <span>Compartir Cita</span>
+                  <span>Crear Tarjeta / Cita</span>
                 </button>
                 <button
                   onClick={() => setSelectedQuote(null)}
@@ -1507,7 +1440,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             }
           }
           touchStartRef.current = null;
-          handleTextSelection();
+          setTimeout(() => handleTextSelection(), 60);
         }}
         onCopy={handleReaderCopy}
         onContextMenu={(e) => {
@@ -2268,202 +2201,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* Modal Compartir Cita en formato Vertical Historia 9:16 + Share nativo sin link */}
-      {quoteToShare && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4 overflow-y-auto">
-          <div className="w-full max-w-md rounded-2xl border border-[#D4AF37]/40 bg-[#140F11] p-5 sm:p-6 space-y-4 my-auto text-[#F5EFE6]">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-[11px] uppercase tracking-widest text-[#D4AF37]">
-                  Formato Historia 9:16 · Sin letras encimadas
-                </p>
-                <h3 className="font-display text-2xl font-semibold">
-                  Compartir Cita en Historias
-                </h3>
-              </div>
-              <button
-                onClick={() => setQuoteToShare(null)}
-                className="p-2 text-[#C9BFAF] hover:text-[#F5EFE6]"
-                aria-label="Cerrar tarjeta de cita"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Vertical 9:16 Canvas Card (360 x 640 CSS pixels -> crisp 1080 x 1920 at scale: 3) */}
-            <div className="flex justify-center">
-              <div className="overflow-hidden rounded-2xl border border-[#3B161E] shadow-2xl max-h-[60vh] flex items-center justify-center bg-[#0B090A]">
-                <div
-                  ref={quoteCardRef}
-                  style={{
-                    width: '360px',
-                    height: '640px',
-                    backgroundColor: '#0B090A',
-                    backgroundImage: 'radial-gradient(circle at 50% 18%, #2E0C15 0%, #0B090A 72%)',
-                    color: '#F5EFE6',
-                    padding: '38px 28px',
-                    boxSizing: 'border-box',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    fontFamily: 'Lora, Georgia, serif',
-                  }}
-                >
-                  <div
-                    style={{
-                      flex: 1,
-                      border: '1px solid rgba(212, 175, 55, 0.38)',
-                      backgroundColor: 'rgba(19, 11, 14, 0.92)',
-                      padding: '36px 26px',
-                      borderRadius: '18px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      boxSizing: 'border-box',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        fontFamily: 'Plus Jakarta Sans, sans-serif',
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: '11px',
-                          letterSpacing: '0.24em',
-                          textTransform: 'uppercase',
-                          color: '#D4AF37',
-                          fontWeight: 600,
-                        }}
-                      >
-                        NOCTABOOKS
-                      </span>
-                      <span style={{ color: '#D4AF37', fontSize: '15px' }}>☾</span>
-                    </div>
-
-                    <div
-                      style={{
-                        margin: '20px 0',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        justifyContent: 'center',
-                        flex: 1,
-                        minHeight: 0,
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <p
-                        style={{
-                          fontSize:
-                            quoteToShare.length > 420
-                              ? '13px'
-                              : quoteToShare.length > 280
-                                ? '15px'
-                                : quoteToShare.length > 170
-                                  ? '18px'
-                                  : '21px',
-                          lineHeight: quoteToShare.length > 360 ? '1.58' : '1.76',
-                          fontStyle: 'italic',
-                          color: '#F5EFE6',
-                          wordBreak: 'break-word',
-                          overflowWrap: 'anywhere',
-                          margin: 0,
-                          letterSpacing: '0.01em',
-                        }}
-                      >
-                        “{quoteToShare}”
-                      </p>
-                    </div>
-
-                    <div
-                      style={{
-                        borderTop: '1px solid rgba(212, 175, 55, 0.28)',
-                        paddingTop: '18px',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '12px',
-                        fontFamily: 'Plus Jakarta Sans, sans-serif',
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: '15px',
-                            fontWeight: 600,
-                            color: '#F5EFE6',
-                            lineHeight: '1.35',
-                          }}
-                        >
-                          {novel.title}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            color: '#C9BFAF',
-                            marginTop: '4px',
-                            lineHeight: '1.35',
-                          }}
-                        >
-                          {novel.authorName}
-                          {novel.coAuthorName ? ` & ${novel.coAuthorName}` : ''}
-                        </div>
-                      </div>
-                      <div
-                        style={{
-                          width: '30px',
-                          height: '30px',
-                          borderRadius: '50%',
-                          border: '1px solid #D4AF37',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          color: '#D4AF37',
-                          fontSize: '14px',
-                          flexShrink: 0,
-                        }}
-                      >
-                        {dividerSymbol}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {shareFeedback && (
-              <p className="text-xs text-[#D4AF37] text-center">{shareFeedback}</p>
-            )}
-
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-              <button
-                type="button"
-                disabled={generatingQuoteImg || !quoteImageBlob}
-                onClick={handleNativeShareStory}
-                className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] disabled:opacity-50"
-              >
-                <Share2 className="w-4 h-4" />
-                <span>
-                  {generatingQuoteImg ? 'Preparando...' : 'Compartir en Historias'}
-                </span>
-              </button>
-
-              {quoteImageUrl && (
-                <a
-                  href={quoteImageUrl}
-                  download={`cita-${novel.id}-9x16.png`}
-                  className="flex items-center justify-center gap-2 rounded-xl border border-[#D4AF37]/50 bg-[#5C1624] px-4 py-2.5 text-xs font-semibold text-[#F5EFE6] hover:bg-[#701B2D]"
-                >
-                  <Download className="w-4 h-4 text-[#D4AF37]" />
-                  <span>Descargar imagen</span>
-                </a>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* Editor Visual de Citas y Fragmentos */}
+      {quoteCardDraft && (
+        <QuoteCardEditorModal
+          initialDraft={quoteCardDraft}
+          onClose={() => setQuoteCardDraft(null)}
+          onSaveCard={(card) => {
+            onSaveQuoteCard?.(card);
+          }}
+        />
       )}
     </div>
   );

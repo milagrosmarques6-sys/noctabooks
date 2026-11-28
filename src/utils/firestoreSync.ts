@@ -21,6 +21,7 @@ import type {
   ReadingBookmark,
   ReadingStateRecord,
   ReadingStreakState,
+  SavedQuoteCard,
   TextHighlight,
   UserAccount,
   WritingProject,
@@ -255,6 +256,8 @@ export interface UserWorkspaceDoc {
   highlights: TextHighlight[];
   readingProgress: Record<string, number>;
   writingProject: WritingProject;
+  followingFounderIds?: string[];
+  savedCards?: SavedQuoteCard[];
   updatedAt: string;
 }
 

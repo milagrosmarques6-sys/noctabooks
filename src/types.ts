@@ -449,3 +449,54 @@ export interface FanClubPost {
   pollOptions?: Array<{ id: string; label: string; votes: number }>;
   votedOptionId?: string;
 }
+
+export type QuoteCardFormat = '1:1' | '4:5' | '9:16' | '16:9';
+
+export type QuoteCardFontFamily = 'lora' | 'cormorant' | 'sans' | 'georgia' | 'mono';
+
+export type QuoteCardAlign = 'left' | 'center' | 'right';
+
+export type QuoteCardVerticalPosition = 'top' | 'center' | 'bottom';
+
+export type QuoteCardFrameStyle = 'editorial' | 'doble' | 'esquinas' | 'resplandor' | 'ninguno';
+
+export type QuoteCardBackgroundType = 'solid' | 'gradient' | 'template' | 'image';
+
+export interface QuoteCardDesignConfig {
+  format: QuoteCardFormat;
+  fontFamily: QuoteCardFontFamily;
+  fontSize: number;
+  textAlign: QuoteCardAlign;
+  lineHeight: number;
+  letterSpacing: number;
+  padding: number;
+  verticalPosition: QuoteCardVerticalPosition;
+  frameStyle: QuoteCardFrameStyle;
+  frameColor: string;
+  textColor: string;
+  accentColor: string;
+  backgroundType: QuoteCardBackgroundType;
+  backgroundColor: string;
+  backgroundGradient: string;
+  templateId?: string;
+  customImageUrl?: string;
+  imagePosX: number;
+  imagePosY: number;
+  overlayOpacity: number;
+  imageContrast: number;
+  showChapter: boolean;
+}
+
+export interface SavedQuoteCard {
+  id: string;
+  novelId?: string;
+  chapterId?: string;
+  quoteText: string;
+  novelTitle: string;
+  chapterTitle: string;
+  authorName: string;
+  design: QuoteCardDesignConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+

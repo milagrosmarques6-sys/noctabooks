@@ -1,15 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import html2canvas from 'html2canvas';
 import {
   BookOpen,
   Check,
   Copy,
+  Download,
   FileUp,
   Globe,
   Heart,
   LayoutGrid,
   Library,
   Lock,
+  Pencil,
   Plus,
+  Quote,
   Search,
   Share2,
   Table as TableIcon,
@@ -24,6 +28,7 @@ import type {
   ReadingGoal,
   ReadingList,
   ReadingStreakState,
+  SavedQuoteCard,
 } from '../types';
 import {
   getLocalCoverFallback,
@@ -31,13 +36,20 @@ import {
   resolveSafeCoverUrl,
 } from '../utils/fallbackImages';
 import { parseManuscriptFile } from '../utils/fileParser';
+import {
+  bakeCoverImageForExport,
+  QUOTE_CARD_DIMENSIONS,
+} from '../utils/quoteCardPresets';
 import { AnnualReadingSummary } from './AnnualReadingSummary';
+import { QuoteCardCanvas } from './QuoteCardCanvas';
+import { QuoteCardEditorModal } from './QuoteCardEditorModal';
 import { ReadingGoalCard } from './ReadingGoalCard';
 
 interface LibraryViewProps {
   entries: LibraryEntry[];
   novels: Novel[];
   readingLists: ReadingList[];
+  savedCards: SavedQuoteCard[];
   readingStreak: ReadingStreakState;
   readingGoal?: ReadingGoal;
   currentUserName: string;
@@ -51,6 +63,9 @@ interface LibraryViewProps {
   onToggleListPublic: (listId: string) => void;
   onOpenSharedList: (list: ReadingList) => void;
   onToggleLikeReadingList: (listId: string) => void;
+  onSaveQuoteCard: (card: SavedQuoteCard) => void;
+  onDuplicateQuoteCard: (card: SavedQuoteCard) => void;
+  onDeleteQuoteCard: (cardId: string) => void;
 }
 
 const STATUS_OPTIONS: LibraryStatus[] = ['Terminado', 'Leyendo', 'Pendiente', 'Abandonado'];
@@ -71,6 +86,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   entries,
   novels,
   readingLists,
+  savedCards,
   readingStreak,
   readingGoal,
   currentUserName,
@@ -84,14 +100,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onToggleListPublic,
   onOpenSharedList,
   onToggleLikeReadingList,
+  onSaveQuoteCard,
+  onDuplicateQuoteCard,
+  onDeleteQuoteCard,
 }) => {
-  const [viewMode, setViewMode] = useState<'table' | 'gallery' | 'lists'>('table');
+  const [viewMode, setViewMode] = useState<'table' | 'gallery' | 'lists' | 'cards'>('table');
   const [search, setSearch] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [showNewListModal, setShowNewListModal] = useState(false);
   const [addMode, setAddMode] = useState<'file' | 'isbn' | 'manual'>('file');
   const [selectedDetail, setSelectedDetail] = useState<LibraryEntry | null>(null);
   const [copiedListId, setCopiedListId] = useState<string | null>(null);
+  const [editingQuoteCard, setEditingQuoteCard] = useState<SavedQuoteCard | null>(null);
+  const [cardExportTarget, setCardExportTarget] = useState<SavedQuoteCard | null>(null);
+  const [cardBakedBg, setCardBakedBg] = useState<string | null>(null);
+  const [downloadingCardId, setDownloadingCardId] = useState<string | null>(null);
+  const cardExportStageRef = useRef<HTMLDivElement>(null);
 
   // Reading list form states (100% privada por defecto)
   const [listTitle, setListTitle] = useState('');
@@ -226,6 +250,67 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setAuthor('');
     setIsbnInput('');
     setShowAddModal(false);
+  };
+
+  const handleQuickDownloadSavedCard = async (card: SavedQuoteCard, ext: 'png' | 'jpg') => {
+    setDownloadingCardId(`${card.id}_${ext}`);
+    setCardExportTarget(card);
+    try {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+    } catch {
+      // ignore font wait fallback
+    }
+    const dims = QUOTE_CARD_DIMENSIONS[card.design.format] ?? QUOTE_CARD_DIMENSIONS['1:1'];
+    if (card.design.backgroundType === 'image' && card.design.customImageUrl) {
+      const baked = await bakeCoverImageForExport(
+        card.design.customImageUrl,
+        dims.width,
+        dims.height,
+        card.design.imagePosX,
+        card.design.imagePosY,
+        card.design.imageContrast,
+      );
+      setCardBakedBg(baked);
+    } else {
+      setCardBakedBg(null);
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    try {
+      if (cardExportStageRef.current) {
+        const canvas = await html2canvas(cardExportStageRef.current, {
+          scale: dims.exportScale,
+          width: dims.width,
+          height: dims.height,
+          backgroundColor: card.design.backgroundColor || '#0B090A',
+          useCORS: true,
+          logging: false,
+        });
+        const mime = ext === 'png' ? 'image/png' : 'image/jpeg';
+        const dataUrl = canvas.toDataURL(mime, ext === 'jpg' ? 0.94 : 1);
+        const link = document.createElement('a');
+        link.href = dataUrl;
+        const slug =
+          card.novelTitle
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/(^-|-$)/g, '')
+            .slice(0, 28) || 'cita';
+        link.download = `noctabooks-${slug}-${card.design.format.replace(':', 'x')}.${ext}`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      }
+    } catch (err) {
+      console.error('Saved card download error:', err);
+    } finally {
+      setCardBakedBg(null);
+      setCardExportTarget(null);
+      setDownloadingCardId(null);
+    }
   };
 
   return (
@@ -367,6 +452,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           >
             <Library className="w-3.5 h-3.5 text-[#D4AF37]" />
             <span>Mis Estanterías ({readingLists.length})</span>
+          </button>
+          <button
+            onClick={() => setViewMode('cards')}
+            className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap min-h-[38px] ${
+              viewMode === 'cards'
+                ? 'bg-[#5C1624] text-[#F5EFE6]'
+                : 'text-[#C9BFAF] hover:text-[#F5EFE6]'
+            }`}
+          >
+            <Quote className="w-3.5 h-3.5 text-[#D4AF37]" />
+            <span>Mis Tarjetas ({savedCards.length})</span>
           </button>
         </div>
       </div>
@@ -548,8 +644,173 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </section>
       )}
 
+      {/* Vista Mis Tarjetas Guardadas */}
+      {viewMode === 'cards' && (
+        <section className="space-y-5">
+          <div className="rounded-2xl border border-[#5C1624] bg-[#140F11] p-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-[11px] uppercase tracking-widest text-[#D4AF37] mb-1">
+                Colección Visual Privada
+              </p>
+              <h3 className="font-display text-2xl font-semibold text-[#F5EFE6]">
+                Mis Tarjetas de Citas y Fragmentos
+              </h3>
+              <p className="text-xs text-[#C9BFAF] mt-1">
+                Volvé a editar, duplicar o descargar en alta resolución tus citas diseñadas desde el Lector.
+              </p>
+            </div>
+            <span className="font-mono-tabular text-xs rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-1.5 text-[#D4AF37]">
+              {savedCards.length} guardada(s)
+            </span>
+          </div>
+
+          {savedCards.length === 0 ? (
+            <div className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-10 text-center space-y-2.5">
+              <Quote className="w-8 h-8 text-[#D4AF37] mx-auto" />
+              <h4 className="font-display text-2xl font-semibold text-[#F5EFE6]">
+                Aún no guardaste tarjetas de citas
+              </h4>
+              <p className="text-xs text-[#C9BFAF] max-w-md mx-auto leading-relaxed">
+                Abrí cualquier novela en el Lector, seleccioná una frase, diálogo o párrafo y tocá «Crear Tarjeta / Cita» para diseñarla y guardarla aquí.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {savedCards
+                .filter((card) => {
+                  const q = search.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    card.quoteText.toLowerCase().includes(q) ||
+                    card.novelTitle.toLowerCase().includes(q) ||
+                    card.authorName.toLowerCase().includes(q) ||
+                    card.chapterTitle.toLowerCase().includes(q)
+                  );
+                })
+                .map((card) => {
+                  const dims =
+                    QUOTE_CARD_DIMENSIONS[card.design.format] ?? QUOTE_CARD_DIMENSIONS['1:1'];
+                  const thumbMaxW = 240;
+                  const thumbMaxH = 260;
+                  const thumbScale = Math.min(thumbMaxW / dims.width, thumbMaxH / dims.height);
+                  return (
+                    <article
+                      key={card.id}
+                      className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-4 flex flex-col justify-between gap-4 hover:border-[#D4AF37]/45 transition-colors"
+                    >
+                      {/* Miniature Live Preview */}
+                      <div className="flex items-center justify-center rounded-xl border border-[#251116] bg-[#0B090A] p-3 min-h-[220px]">
+                        <div
+                          style={{
+                            width: `${Math.round(dims.width * thumbScale)}px`,
+                            height: `${Math.round(dims.height * thumbScale)}px`,
+                            position: 'relative',
+                            overflow: 'hidden',
+                            borderRadius: '8px',
+                            boxShadow: '0 10px 28px rgba(0,0,0,0.55)',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${dims.width}px`,
+                              height: `${dims.height}px`,
+                              transform: `scale(${thumbScale})`,
+                              transformOrigin: 'top left',
+                              pointerEvents: 'none',
+                            }}
+                          >
+                            <QuoteCardCanvas
+                              quoteText={card.quoteText}
+                              novelTitle={card.novelTitle}
+                              chapterTitle={card.chapterTitle}
+                              authorName={card.authorName}
+                              design={card.design}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Metadata */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] uppercase tracking-wider font-semibold text-[#D4AF37]">
+                            {dims.label}
+                          </span>
+                          <span className="font-mono-tabular text-[10px] text-[#8D7D72]">
+                            {card.updatedAt.slice(0, 10)}
+                          </span>
+                        </div>
+                        <h4 className="font-display text-lg font-semibold text-[#F5EFE6] truncate">
+                          {card.novelTitle}
+                        </h4>
+                        <p className="text-[11px] text-[#C9BFAF] truncate">
+                          {card.chapterTitle} · Por {card.authorName}
+                        </p>
+                      </div>
+
+                      {/* Actions: Edit, Duplicate, Download PNG/JPG, Delete */}
+                      <div className="pt-3 border-t border-[#251116] flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setEditingQuoteCard(card)}
+                            className="flex items-center gap-1 rounded-lg bg-[#D4AF37] px-2.5 py-1.5 text-[11px] font-semibold text-[#0B090A] hover:bg-[#E0BE4C]"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Editar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDuplicateQuoteCard(card)}
+                            className="flex items-center gap-1 rounded-lg border border-[#3B161E] bg-[#0B090A] px-2.5 py-1.5 text-[11px] font-medium text-[#E3D8CA] hover:border-[#D4AF37]"
+                          >
+                            <Copy className="w-3 h-3 text-[#D4AF37]" />
+                            <span>Duplicar</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={downloadingCardId !== null}
+                            onClick={() => handleQuickDownloadSavedCard(card, 'png')}
+                            className="flex items-center gap-1 rounded-lg border border-[#5C1624] bg-[#5C1624]/50 px-2.5 py-1.5 text-[11px] font-medium text-[#F5EFE6] hover:bg-[#5C1624] disabled:opacity-50"
+                            title="Descargar en PNG"
+                          >
+                            <Download className="w-3 h-3 text-[#D4AF37]" />
+                            <span>
+                              {downloadingCardId === `${card.id}_png` ? '...' : 'PNG'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={downloadingCardId !== null}
+                            onClick={() => handleQuickDownloadSavedCard(card, 'jpg')}
+                            className="flex items-center gap-1 rounded-lg border border-[#3B161E] bg-[#0B090A] px-2 py-1.5 text-[11px] font-medium text-[#C9BFAF] hover:border-[#D4AF37] disabled:opacity-50"
+                            title="Descargar en JPG"
+                          >
+                            <span>
+                              {downloadingCardId === `${card.id}_jpg` ? '...' : 'JPG'}
+                            </span>
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => onDeleteQuoteCard(card.id)}
+                          className="p-1.5 text-[#8D7D72] hover:text-red-400"
+                          aria-label={`Eliminar tarjeta de ${card.novelTitle}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Vista Tabla estilo Notion */}
-      {viewMode !== 'lists' && filtered.length === 0 ? (
+      {(viewMode === 'table' || viewMode === 'gallery') && filtered.length === 0 ? (
         <div className="rounded-2xl border border-[#D4AF37]/35 bg-[#140F11] p-10 text-center space-y-3">
           <BookOpen className="w-8 h-8 text-[#D4AF37] mx-auto" />
           <p className="font-mono-tabular text-xs uppercase tracking-widest text-[#D4AF37]">
@@ -1167,6 +1428,39 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
             </form>
           </div>
+        </div>
+      )}
+      {/* Editor Visual al re-editar una tarjeta guardada */}
+      {editingQuoteCard && (
+        <QuoteCardEditorModal
+          initialDraft={editingQuoteCard}
+          onClose={() => setEditingQuoteCard(null)}
+          onSaveCard={(updated) => {
+            onSaveQuoteCard(updated);
+          }}
+        />
+      )}
+
+      {/* Offscreen stage for quick PNG/JPG download from Mis Tarjetas */}
+      {cardExportTarget && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-9999px',
+            top: 0,
+            pointerEvents: 'none',
+          }}
+        >
+          <QuoteCardCanvas
+            innerRef={cardExportStageRef}
+            quoteText={cardExportTarget.quoteText}
+            novelTitle={cardExportTarget.novelTitle}
+            chapterTitle={cardExportTarget.chapterTitle}
+            authorName={cardExportTarget.authorName}
+            design={cardExportTarget.design}
+            bakedExportBgUrl={cardBakedBg}
+          />
         </div>
       )}
     </div>
