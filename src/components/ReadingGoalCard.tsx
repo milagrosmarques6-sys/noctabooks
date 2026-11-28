@@ -30,16 +30,44 @@ export const ReadingGoalCard: React.FC<ReadingGoalCardProps> = ({
     setMinutesDraft(String(activeGoal.targetMinutes));
   }, [activeGoal.period, activeGoal.targetMinutes]);
 
+  const safeStreak: ReadingStreakState = {
+    consecutiveNights: Number.isFinite(readingStreak?.consecutiveNights)
+      ? readingStreak.consecutiveNights
+      : 0,
+    lastReadDate: typeof readingStreak?.lastReadDate === 'string' ? readingStreak.lastReadDate : '',
+    midnightMinutes: Number.isFinite(readingStreak?.midnightMinutes)
+      ? readingStreak.midnightMinutes
+      : 0,
+    totalReadingMinutes: Number.isFinite(readingStreak?.totalReadingMinutes)
+      ? readingStreak.totalReadingMinutes
+      : 0,
+    unlockedBadges: Array.isArray(readingStreak?.unlockedBadges)
+      ? readingStreak.unlockedBadges
+      : [],
+    dailyMinutes:
+      readingStreak?.dailyMinutes && typeof readingStreak.dailyMinutes === 'object'
+        ? readingStreak.dailyMinutes
+        : {},
+    monthlyMinutes:
+      readingStreak?.monthlyMinutes && typeof readingStreak.monthlyMinutes === 'object'
+        ? readingStreak.monthlyMinutes
+        : {},
+  };
+
   const today = new Date().toISOString().slice(0, 10);
   const monthKey = today.slice(0, 7);
 
-  const currentMinutes =
+  const rawCurrentMinutes =
     activeGoal.period === 'daily'
-      ? readingStreak.dailyMinutes?.[today] ?? 0
-      : readingStreak.monthlyMinutes?.[monthKey] ??
-        (readingStreak.lastReadDate?.startsWith(monthKey) ? readingStreak.totalReadingMinutes : 0);
+      ? safeStreak.dailyMinutes?.[today] ?? 0
+      : safeStreak.monthlyMinutes?.[monthKey] ??
+        (safeStreak.lastReadDate.startsWith(monthKey) ? safeStreak.totalReadingMinutes : 0);
+  const currentMinutes = Number.isFinite(rawCurrentMinutes) ? Math.max(0, rawCurrentMinutes) : 0;
 
-  const safeTarget = Math.max(1, activeGoal.targetMinutes);
+  const safeTarget = Math.max(
+    1,
+    Number.isFinite(activeGoal.targetMinutes) ? activeGoal.targetMinutes : 30,
+  );
   const progressRatio = Math.min(1, currentMinutes / safeTarget);
   const progressPct = Math.round(progressRatio * 100);
   const isGoalReached = currentMinutes >= safeTarget;

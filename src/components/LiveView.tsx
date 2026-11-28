@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BookOpen,
   Crown,
+  Flag,
   Lock,
   MessageCircleQuestion,
   Mic,
@@ -39,6 +40,10 @@ import {
   OperationType,
   stripUndefined,
 } from '../utils/firestoreSync';
+import {
+  COMMENT_MODERATION_REMINDER,
+  moderateCommentText,
+} from '../utils/commentModeration';
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -58,6 +63,8 @@ interface LiveViewProps {
   isCreator?: boolean;
   onCreateRoom: (room: LiveRoom) => void;
   onEndRoom?: (roomId: string) => void;
+  onReportComment?: (msgId: string, authorName: string, excerpt: string) => void;
+  onAccountSuspended?: (law: string, reason: string) => void;
 }
 
 export const LiveView: React.FC<LiveViewProps> = ({
@@ -70,6 +77,8 @@ export const LiveView: React.FC<LiveViewProps> = ({
   isCreator = false,
   onCreateRoom,
   onEndRoom,
+  onReportComment,
+  onAccountSuspended,
 }) => {
   const activeRooms = useMemo(
     () =>
@@ -744,6 +753,14 @@ export const LiveView: React.FC<LiveViewProps> = ({
     e.preventDefault();
     if (!inputText.trim() || !enteredRoom) return;
     setErrorMsg(null);
+    const check = moderateCommentText(inputText);
+    if (!check.allowed) {
+      setErrorMsg(check.reason);
+      if (check.severity === 'zero_tolerance' && onAccountSuspended) {
+        onAccountSuspended(check.violatedLaw, check.reason);
+      }
+      return;
+    }
     const nowMs = Date.now();
     const msgId = `lmsg_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
     const newMsg: LiveMessage = {
@@ -1430,6 +1447,17 @@ export const LiveView: React.FC<LiveViewProps> = ({
                                   />
                                 </button>
                               )}
+                              {onReportComment && (
+                                <button
+                                  type="button"
+                                  onClick={() => onReportComment(msg.id, msg.authorName, msg.text)}
+                                  className="inline-flex items-center gap-1 rounded border border-[#3B161E] px-1.5 py-0.5 text-[10px] text-[#C9BFAF] hover:border-[#D4AF37] hover:text-[#D4AF37]"
+                                  title="Denunciar comentario"
+                                >
+                                  <Flag className="w-2.5 h-2.5" />
+                                  <span>Denunciar comentario</span>
+                                </button>
+                              )}
                             </div>
                           </div>
                           <p className="text-xs text-[#F5EFE6] leading-relaxed">{msg.text}</p>
@@ -1443,6 +1471,9 @@ export const LiveView: React.FC<LiveViewProps> = ({
                     onSubmit={handleSendMessage}
                     className="p-3 border-t border-[#3B161E] bg-[#0B090A] space-y-2 shrink-0"
                   >
+                    <p className="rounded-lg border border-[#3B161E] bg-[#140F11] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#C9BFAF]">
+                      {COMMENT_MODERATION_REMINDER}
+                    </p>
                     <label className="flex items-center gap-2 text-xs text-[#C9BFAF] cursor-pointer">
                       <input
                         type="checkbox"
@@ -1457,7 +1488,10 @@ export const LiveView: React.FC<LiveViewProps> = ({
                       <input
                         type="text"
                         value={inputText}
-                        onChange={(e) => setInputText(e.target.value)}
+                        onChange={(e) => {
+                          setInputText(e.target.value);
+                          if (errorMsg) setErrorMsg(null);
+                        }}
                         placeholder="Comentá en el vivo..."
                         className="flex-1 rounded-lg border border-[#3B161E] bg-[#140F11] px-3 py-2.5 text-xs text-[#F5EFE6] focus:border-[#D4AF37] focus:outline-none"
                       />

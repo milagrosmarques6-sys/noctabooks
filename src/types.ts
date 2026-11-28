@@ -46,6 +46,13 @@ export interface UserAccount {
   referralCode?: string;
   referredByCode?: string;
   referredEmails?: string[];
+  passwordHash?: string;
+  legalFirstName?: string;
+  legalLastName?: string;
+  gmailVerified?: boolean;
+  securityQuestion?: string;
+  securityAnswerHash?: string;
+  recoveryCodeHash?: string;
 }
 
 export type SceneDividerStyle = 'luna' | 'daga' | 'rosa' | 'estrellas';
@@ -69,7 +76,7 @@ export interface FounderCode {
 
 export interface ModerationReport {
   id: string;
-  targetType: 'chapter' | 'profile';
+  targetType: 'chapter' | 'profile' | 'comment';
   targetId: string;
   targetTitle: string;
   reporterEmail: string;
@@ -265,7 +272,10 @@ export interface Novel {
   coAuthorEmail?: string;
   isFeatured?: boolean;
   category: Exclude<NovelCategory, 'Todas'>;
+  secondaryCategories?: Array<Exclude<NovelCategory, 'Todas'>>;
   isAdult: boolean;
+  isPublicDomain?: boolean;
+  publisherLabel?: string;
   tropes?: string[];
   triggerWarnings?: string[];
   sceneDivider?: SceneDividerStyle;
@@ -416,11 +426,13 @@ export interface LiveMessage {
 
 export interface AppNotification {
   id: string;
-  type: 'follower' | 'chapter' | 'reply' | 'report' | 'founder_app' | 'new_user' | 'goal';
+  type: 'follower' | 'chapter' | 'reply' | 'report' | 'founder_app' | 'new_user' | 'goal' | 'help_inbox';
   title: string;
   detail: string;
   timeAgo: string;
   read: boolean;
+  gmailForwarded?: boolean;
+  createdAtMs?: number;
 }
 
 export interface AwardCategory {
@@ -499,4 +511,21 @@ export interface SavedQuoteCard {
   createdAt: string;
   updatedAt: string;
 }
+
+export type HelpInboxCategory = 'mensaje' | 'funcion' | 'error' | 'colaboracion';
+
+export interface HelpInboxMessage {
+  id: string;
+  category: HelpInboxCategory;
+  subject: string;
+  message: string;
+  senderName: string;
+  senderEmail?: string;
+  createdAt: string;
+  createdAtMs: number;
+  status: 'Pendiente' | 'Respondido';
+  creatorReply?: string;
+  repliedAt?: string;
+}
+
 

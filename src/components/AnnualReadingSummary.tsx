@@ -76,43 +76,88 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
   novels,
   onActionEmptyLibrary,
 }) => {
+  const safeLibrary = useMemo(
+    () =>
+      Array.isArray(library)
+        ? library.filter((e): e is LibraryEntry => Boolean(e && typeof e === 'object'))
+        : [],
+    [library],
+  );
+  const safeNovels = useMemo(
+    () =>
+      Array.isArray(novels)
+        ? novels.filter((n): n is Novel => Boolean(n && typeof n === 'object'))
+        : [],
+    [novels],
+  );
+  const safeStreak = useMemo<ReadingStreakState>(
+    () => ({
+      consecutiveNights: Number.isFinite(readingStreak?.consecutiveNights)
+        ? readingStreak.consecutiveNights
+        : 0,
+      lastReadDate:
+        typeof readingStreak?.lastReadDate === 'string' ? readingStreak.lastReadDate : '',
+      midnightMinutes: Number.isFinite(readingStreak?.midnightMinutes)
+        ? readingStreak.midnightMinutes
+        : 0,
+      totalReadingMinutes: Number.isFinite(readingStreak?.totalReadingMinutes)
+        ? readingStreak.totalReadingMinutes
+        : 0,
+      unlockedBadges: Array.isArray(readingStreak?.unlockedBadges)
+        ? readingStreak.unlockedBadges
+        : [],
+      dailyMinutes:
+        readingStreak?.dailyMinutes && typeof readingStreak.dailyMinutes === 'object'
+          ? readingStreak.dailyMinutes
+          : {},
+      monthlyMinutes:
+        readingStreak?.monthlyMinutes && typeof readingStreak.monthlyMinutes === 'object'
+          ? readingStreak.monthlyMinutes
+          : {},
+    }),
+    [readingStreak],
+  );
+
   const currentYear = String(new Date().getFullYear());
 
   const availableYears = useMemo(() => {
     const years = new Set<string>([currentYear]);
-    for (const entry of library) {
-      const yr = entry.exactDate?.slice(0, 4);
+    for (const entry of safeLibrary) {
+      const yr = typeof entry.exactDate === 'string' ? entry.exactDate.slice(0, 4) : '';
       if (yr && /^\d{4}$/.test(yr)) years.add(yr);
     }
-    if (readingStreak.lastReadDate && /^\d{4}/.test(readingStreak.lastReadDate)) {
-      years.add(readingStreak.lastReadDate.slice(0, 4));
+    if (safeStreak.lastReadDate && /^\d{4}/.test(safeStreak.lastReadDate)) {
+      years.add(safeStreak.lastReadDate.slice(0, 4));
     }
-    if (readingStreak.monthlyMinutes) {
-      for (const key of Object.keys(readingStreak.monthlyMinutes)) {
+    if (safeStreak.monthlyMinutes) {
+      for (const key of Object.keys(safeStreak.monthlyMinutes)) {
         const yr = key.slice(0, 4);
         if (/^\d{4}$/.test(yr)) years.add(yr);
       }
     }
     return Array.from(years).sort((a, b) => b.localeCompare(a));
-  }, [currentYear, library, readingStreak]);
+  }, [currentYear, safeLibrary, safeStreak]);
 
   const [selectedYear, setSelectedYear] = useState<string>(currentYear);
 
   const activeYear = availableYears.includes(selectedYear) ? selectedYear : currentYear;
 
   const yearLibraryEntries = useMemo(
-    () => library.filter((entry) => entry.exactDate?.startsWith(activeYear)),
-    [library, activeYear],
+    () =>
+      safeLibrary.filter(
+        (entry) => typeof entry.exactDate === 'string' && entry.exactDate.startsWith(activeYear),
+      ),
+    [safeLibrary, activeYear],
   );
 
   const monthlyData = useMemo<MonthlyHoursDatum[]>(() => {
-    const recordedMap = readingStreak.monthlyMinutes ?? {};
+    const recordedMap = safeStreak.monthlyMinutes ?? {};
     const hasRecordedForYear = Object.keys(recordedMap).some((k) => k.startsWith(`${activeYear}-`));
 
     const fallbackMonthKey = (() => {
-      if (hasRecordedForYear || readingStreak.totalReadingMinutes <= 0) return '';
-      if (readingStreak.lastReadDate && readingStreak.lastReadDate.startsWith(activeYear)) {
-        return readingStreak.lastReadDate.slice(0, 7);
+      if (hasRecordedForYear || safeStreak.totalReadingMinutes <= 0) return '';
+      if (safeStreak.lastReadDate && safeStreak.lastReadDate.startsWith(activeYear)) {
+        return safeStreak.lastReadDate.slice(0, 7);
       }
       if (activeYear === currentYear) {
         return new Date().toISOString().slice(0, 7);
@@ -124,12 +169,12 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
       const monthKey = `${activeYear}-${m.code}`;
       const rawMinutes =
         recordedMap[monthKey] ??
-        (fallbackMonthKey === monthKey ? readingStreak.totalReadingMinutes : 0);
-      const minutos = Math.max(0, Math.round(rawMinutes));
+        (fallbackMonthKey === monthKey ? safeStreak.totalReadingMinutes : 0);
+      const minutos = Number.isFinite(rawMinutes) ? Math.max(0, Math.round(rawMinutes)) : 0;
       const horas = Math.round((minutos / 60) * 100) / 100;
 
-      const monthEntries = yearLibraryEntries.filter((entry) =>
-        entry.exactDate?.startsWith(monthKey),
+      const monthEntries = yearLibraryEntries.filter(
+        (entry) => typeof entry.exactDate === 'string' && entry.exactDate.startsWith(monthKey),
       );
       const terminados = monthEntries.filter((e) => e.status === 'Terminado').length;
 
@@ -143,7 +188,7 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
         terminados,
       };
     });
-  }, [activeYear, currentYear, readingStreak, yearLibraryEntries]);
+  }, [activeYear, currentYear, safeStreak, yearLibraryEntries]);
 
   const peakMonthHours = useMemo(
     () => monthlyData.reduce((max, item) => Math.max(max, item.horas), 0),
@@ -156,19 +201,21 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
   );
 
   const genreData = useMemo<FavoriteGenreDatum[]>(() => {
-    const sourceEntries = yearLibraryEntries.length > 0 ? yearLibraryEntries : library;
+    const sourceEntries = yearLibraryEntries.length > 0 ? yearLibraryEntries : safeLibrary;
     const grouped = new Map<string, { libros: number; terminados: number; ratingSum: number }>();
 
     for (const entry of sourceEntries) {
-      const linkedNovel = novels.find(
+      const safeTitle = typeof entry.title === 'string' ? entry.title : '';
+      const linkedNovel = safeNovels.find(
         (n) =>
           (entry.novelId && n.id === entry.novelId) ||
-          n.title.trim().toLowerCase() === entry.title.trim().toLowerCase(),
+          (typeof n.title === 'string' &&
+            n.title.trim().toLowerCase() === safeTitle.trim().toLowerCase()),
       );
       const genreLabel =
         entry.category ||
         linkedNovel?.category ||
-        (entry.importedChapters && entry.importedChapters.length > 0
+        (Array.isArray(entry.importedChapters) && entry.importedChapters.length > 0
           ? 'Archivo privado'
           : 'Lectura general');
 
@@ -190,7 +237,7 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
       }))
       .sort((a, b) => b.libros - a.libros || b.terminados - a.terminados || b.promedio - a.promedio)
       .slice(0, 7);
-  }, [library, novels, yearLibraryEntries]);
+  }, [safeLibrary, safeNovels, yearLibraryEntries]);
 
   const finishedInYear = useMemo(
     () => yearLibraryEntries.filter((e) => e.status === 'Terminado').length,
@@ -257,14 +304,14 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
         <div className="rounded-xl border border-[#3B161E] bg-[#0B090A] p-4">
           <p className="text-xs text-[#A89A8E]">Lectura de madrugada</p>
           <p className="font-mono-tabular text-xl sm:text-2xl font-semibold text-[#F5EFE6] mt-1">
-            {formatMinutesAsHours(readingStreak.midnightMinutes)}
+            {formatMinutesAsHours(safeStreak.midnightMinutes)}
           </p>
         </div>
 
         <div className="rounded-xl border border-[#3B161E] bg-[#0B090A] p-4">
           <p className="text-xs text-[#A89A8E]">Racha nocturna actual</p>
           <p className="font-mono-tabular text-xl sm:text-2xl font-semibold text-[#F5EFE6] mt-1">
-            {readingStreak.consecutiveNights} {readingStreak.consecutiveNights === 1 ? 'noche' : 'noches'}
+            {safeStreak.consecutiveNights} {safeStreak.consecutiveNights === 1 ? 'noche' : 'noches'}
           </p>
         </div>
 
@@ -368,7 +415,7 @@ export const AnnualReadingSummary: React.FC<AnnualReadingSummaryProps> = ({
               <span>Géneros favoritos en tu biblioteca</span>
             </div>
             <span className="text-[11px] font-mono-tabular text-[#9C8D80]">
-              {library.length} {library.length === 1 ? 'libro' : 'libros'}
+              {safeLibrary.length} {safeLibrary.length === 1 ? 'libro' : 'libros'}
             </span>
           </div>
 

@@ -48,7 +48,18 @@ import type {
   TextHighlight,
 } from '../types';
 import { ambientAudio, type AmbientMode } from '../utils/ambientAudio';
+import {
+  COMMENT_MODERATION_REMINDER,
+  moderateCommentText,
+} from '../utils/commentModeration';
+import { motion } from 'motion/react';
 import { QuoteCardEditorModal, type QuoteCardDraftInput } from './QuoteCardEditorModal';
+import {
+  type OutgoingPageSnapshot,
+  PAGE_TURN_EFFECT_OPTIONS,
+  type PageTurnEffect,
+  PageTurnTransitionStage,
+} from './PageTurnTransitionStage';
 
 interface ReaderViewProps {
   novel: Novel;
@@ -85,6 +96,8 @@ interface ReaderViewProps {
   onVotePoll: (novelId: string, chapterId: string, optionId: string) => void;
   onOpenCharacterStudio: (novelId: string) => void;
   onReportChapter: (chapterId: string, chapterTitle: string) => void;
+  onReportComment?: (commentId: string, authorName: string, commentExcerpt: string) => void;
+  onAccountSuspended?: (law: string, reason: string) => void;
   onSaveQuoteCard?: (card: SavedQuoteCard) => void;
 }
 
@@ -127,6 +140,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onVotePoll,
   onOpenCharacterStudio,
   onReportChapter,
+  onReportComment,
+  onAccountSuspended,
   onSaveQuoteCard,
 }) => {
   const [chapterIndex, setChapterIndex] = useState(
@@ -135,6 +150,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [marathonMode, setMarathonMode] = useState(false);
   const [immersiveMode, setImmersiveMode] = useState(false);
   const [chapterTransitioning, setChapterTransitioning] = useState(false);
+  const [pageTurnEffect, setPageTurnEffect] = useState<PageTurnEffect>(() => {
+    if (typeof window === 'undefined') return 'realistic';
+    try {
+      const saved = localStorage.getItem('noctabooks_page_turn_effect') as PageTurnEffect | null;
+      if (
+        saved === 'realistic' ||
+        saved === 'torn' ||
+        saved === 'crumple' ||
+        saved === 'fire' ||
+        saved === 'smooth'
+      ) {
+        return saved;
+      }
+      return 'realistic';
+    } catch {
+      return 'realistic';
+    }
+  });
+  const [outgoingPage, setOutgoingPage] = useState<OutgoingPageSnapshot | null>(null);
+  const [transitionDirection, setTransitionDirection] = useState<'forward' | 'backward'>('forward');
+  const [pageTransitionKey, setPageTransitionKey] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [showNotebook, setShowNotebook] = useState(false);
   const [noSpoilersMode, setNoSpoilersMode] = useState(true);
@@ -208,6 +244,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     quoteSnippet?: string;
   } | null>(null);
   const [commentInput, setCommentInput] = useState('');
+  const [commentModError, setCommentModError] = useState<string | null>(null);
   const [commentIsSpoiler, setCommentIsSpoiler] = useState(false);
 
   // Interactive Visual Quote Card Editor draft
@@ -249,19 +286,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   };
 
+  const triggerPageTurnEffect = (
+    overrideEffect?: PageTurnEffect,
+    direction: 'forward' | 'backward' = 'forward',
+  ) => {
+    const activeEffect = overrideEffect ?? pageTurnEffect;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const current = activeChapterRef.current;
+
+    setTransitionDirection(direction);
+    setPageTransitionKey((prev) => prev + 1);
+
+    if (prefersReducedMotion || activeEffect === 'smooth' || !current) {
+      setOutgoingPage(null);
+      setChapterTransitioning(true);
+      window.setTimeout(() => setChapterTransitioning(false), 180);
+      return;
+    }
+
+    setOutgoingPage({
+      id: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      novelTitle: novel.title,
+      authorLine: `${novel.authorName}${novel.coAuthorName ? ` & ${novel.coAuthorName}` : ''}`,
+      chapterTitle: current.title,
+      paragraphs: current.paragraphs.filter((p) => !isDividerParagraph(p)).slice(0, 4),
+      effect: activeEffect,
+      direction,
+      paperTheme,
+    });
+  };
+
   const smoothSwitchChapter = (nextIdx: number) => {
     const clamped = Math.max(0, Math.min(novel.chapters.length - 1, nextIdx));
     if (clamped === chapterIndex) return;
-    setChapterTransitioning(true);
-    setTimeout(() => {
-      setChapterIndex(clamped);
-      if (immersiveScrollRef.current) {
-        immersiveScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
-      } else {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-      setTimeout(() => setChapterTransitioning(false), 120);
-    }, 150);
+    const direction: 'forward' | 'backward' = clamped > chapterIndex ? 'forward' : 'backward';
+    triggerPageTurnEffect(pageTurnEffect, direction);
+    setChapterIndex(clamped);
+    if (immersiveScrollRef.current) {
+      immersiveScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
   const showCopyGuardNotice = (msg: string) => {
@@ -312,6 +379,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       // ignore storage errors
     }
   }, [nightRedLightOpacity]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('noctabooks_page_turn_effect', pageTurnEffect);
+    } catch {
+      // ignore storage errors
+    }
+  }, [pageTurnEffect]);
 
   const isDividerParagraph = (text: string) => {
     const trimmed = text.trim();
@@ -880,9 +955,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <ArrowLeft className="w-5 h-5" />
             </button>
             <div className="min-w-0">
-              <p className="font-display text-lg font-semibold truncate text-[#F5EFE6]">
-                {novel.title}
-              </p>
+              <div className="flex items-center gap-2 min-w-0">
+                <p className="font-display text-lg font-semibold truncate text-[#F5EFE6]">
+                  {novel.title}
+                </p>
+                {novel.isPublicDomain && (
+                  <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-[#D4AF37]/40 bg-[#5C1624]/60 px-2 py-0.5 text-[10px] font-medium text-[#D4AF37] shrink-0">
+                    <ShieldCheck className="w-3 h-3" />
+                    <span>Dominio Público · Sin Copyright</span>
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-[#C9BFAF] truncate flex items-center gap-1.5">
                 <span>{marathonMode ? 'Modo Maratón' : activeChapter?.title}</span>
                 <span aria-hidden="true">·</span>
@@ -1282,109 +1365,170 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         {/* Settings Panel */}
         {showSettings && (
           <div className="border-t border-[#3B161E] bg-[#140F11] px-4 py-4">
-            <div className="max-w-4xl mx-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-xs">
-              <div>
-                <p className="text-[#C9BFAF] mb-2">Tipografía</p>
-                <div className="flex gap-1.5">
-                  {[
-                    { id: 'lora', label: 'Lora' },
-                    { id: 'cormorant', label: 'Editorial' },
-                    { id: 'sans', label: 'Moderna' },
-                  ].map((f) => (
+            <div className="max-w-4xl mx-auto space-y-4 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                <div>
+                  <p className="text-[#C9BFAF] mb-2">Tipografía</p>
+                  <div className="flex gap-1.5">
+                    {[
+                      { id: 'lora', label: 'Lora' },
+                      { id: 'cormorant', label: 'Editorial' },
+                      { id: 'sans', label: 'Moderna' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        onClick={() => setFontChoice(f.id as FontChoice)}
+                        className={`flex-1 rounded-lg py-1.5 border ${
+                          fontChoice === f.id
+                            ? 'border-[#D4AF37] bg-[#5C1624] text-[#F5EFE6]'
+                            : 'border-[#3B161E] text-[#C9BFAF]'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-[#C9BFAF] mb-2">Tamaño ({fontSize}px)</p>
+                  <input
+                    type="range"
+                    min="15"
+                    max="23"
+                    value={fontSize}
+                    onChange={(e) => setFontSize(Number(e.target.value))}
+                    className="w-full accent-[#D4AF37]"
+                  />
+                </div>
+
+                <div>
+                  <p className="text-[#C9BFAF] mb-2">Interlineado ({lineHeight})</p>
+                  <input
+                    type="range"
+                    min="1.5"
+                    max="2.2"
+                    step="0.05"
+                    value={lineHeight}
+                    onChange={(e) => setLineHeight(Number(e.target.value))}
+                    className="w-full accent-[#D4AF37]"
+                  />
+                </div>
+
+                <div>
+                  <p className="text-[#C9BFAF] mb-2">Papel y Fondo</p>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[
+                      { id: 'dark', label: 'Negro', color: '#0B090A' },
+                      { id: 'burgundy', label: 'Vino', color: '#290D14' },
+                      { id: 'parchment', label: 'Hoja', color: '#F4ECD8' },
+                      { id: 'ivory', label: 'Marfil', color: '#FAF6EE' },
+                    ].map((bg) => (
+                      <button
+                        key={bg.id}
+                        onClick={() => setPaperTheme(bg.id as PaperTheme)}
+                        className={`rounded-lg py-1.5 text-[11px] font-medium border ${
+                          paperTheme === bg.id ? 'border-[#D4AF37] ring-1 ring-[#D4AF37]' : 'border-[#3B161E]'
+                        }`}
+                        style={{
+                          backgroundColor: bg.color,
+                          color: bg.id === 'parchment' || bg.id === 'ivory' ? '#231B16' : '#F5EFE6',
+                        }}
+                      >
+                        {bg.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-[#C9BFAF]">Luz roja ({Math.round(nightRedLightOpacity * 100)}%)</span>
                     <button
-                      key={f.id}
-                      onClick={() => setFontChoice(f.id as FontChoice)}
-                      className={`flex-1 rounded-lg py-1.5 border ${
-                        fontChoice === f.id
-                          ? 'border-[#D4AF37] bg-[#5C1624] text-[#F5EFE6]'
-                          : 'border-[#3B161E] text-[#C9BFAF]'
+                      type="button"
+                      onClick={() => setNightRedLightEnabled((prev) => !prev)}
+                      className={`rounded px-2 py-0.5 text-[10px] font-semibold border ${
+                        nightRedLightEnabled
+                          ? 'border-red-400/60 bg-[#5C1624] text-red-200'
+                          : 'border-[#3B161E] bg-[#0B090A] text-[#9C8D80]'
                       }`}
                     >
-                      {f.label}
+                      {nightRedLightEnabled ? 'Activo' : 'Apagado'}
                     </button>
-                  ))}
+                  </div>
+                  <input
+                    type="range"
+                    min="0.10"
+                    max="0.80"
+                    step="0.05"
+                    value={nightRedLightOpacity}
+                    onChange={(e) => {
+                      setNightRedLightOpacity(Number(e.target.value));
+                      if (!nightRedLightEnabled) setNightRedLightEnabled(true);
+                    }}
+                    aria-label="Intensidad de luz roja nocturna"
+                    className="w-full accent-[#D4AF37]"
+                  />
                 </div>
               </div>
 
-              <div>
-                <p className="text-[#C9BFAF] mb-2">Tamaño ({fontSize}px)</p>
-                <input
-                  type="range"
-                  min="15"
-                  max="23"
-                  value={fontSize}
-                  onChange={(e) => setFontSize(Number(e.target.value))}
-                  className="w-full accent-[#D4AF37]"
-                />
-              </div>
-
-              <div>
-                <p className="text-[#C9BFAF] mb-2">Interlineado ({lineHeight})</p>
-                <input
-                  type="range"
-                  min="1.5"
-                  max="2.2"
-                  step="0.05"
-                  value={lineHeight}
-                  onChange={(e) => setLineHeight(Number(e.target.value))}
-                  className="w-full accent-[#D4AF37]"
-                />
-              </div>
-
-              <div>
-                <p className="text-[#C9BFAF] mb-2">Papel y Fondo</p>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[
-                    { id: 'dark', label: 'Negro', color: '#0B090A' },
-                    { id: 'burgundy', label: 'Vino', color: '#290D14' },
-                    { id: 'parchment', label: 'Hoja', color: '#F4ECD8' },
-                    { id: 'ivory', label: 'Marfil', color: '#FAF6EE' },
-                  ].map((bg) => (
-                    <button
-                      key={bg.id}
-                      onClick={() => setPaperTheme(bg.id as PaperTheme)}
-                      className={`rounded-lg py-1.5 text-[11px] font-medium border ${
-                        paperTheme === bg.id ? 'border-[#D4AF37] ring-1 ring-[#D4AF37]' : 'border-[#3B161E]'
-                      }`}
-                      style={{
-                        backgroundColor: bg.color,
-                        color: bg.id === 'parchment' || bg.id === 'ivory' ? '#231B16' : '#F5EFE6',
-                      }}
-                    >
-                      {bg.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[#C9BFAF]">Luz roja ({Math.round(nightRedLightOpacity * 100)}%)</span>
+              {/* Selector: Efecto al pasar de página / capítulo */}
+              <div className="pt-3 border-t border-[#2A1318] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[#D4AF37] font-semibold">
+                      Efecto al pasar de página / capítulo
+                    </p>
+                    <p className="text-[11px] text-[#9C8D80]">
+                      {
+                        PAGE_TURN_EFFECT_OPTIONS.find((opt) => opt.id === pageTurnEffect)
+                          ?.description
+                      }
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => setNightRedLightEnabled((prev) => !prev)}
-                    className={`rounded px-2 py-0.5 text-[10px] font-semibold border ${
-                      nightRedLightEnabled
-                        ? 'border-red-400/60 bg-[#5C1624] text-red-200'
-                        : 'border-[#3B161E] bg-[#0B090A] text-[#9C8D80]'
-                    }`}
+                    onClick={() => {
+                      setShowSettings(false);
+                      triggerPageTurnEffect(pageTurnEffect, 'forward');
+                    }}
+                    className="min-h-[36px] rounded-lg border border-[#D4AF37]/50 bg-[#5C1624] px-3 py-1.5 text-[11px] font-semibold text-[#D4AF37] hover:bg-[#701B2D] whitespace-nowrap"
                   >
-                    {nightRedLightEnabled ? 'Activo' : 'Apagado'}
+                    Probar efecto
                   </button>
                 </div>
-                <input
-                  type="range"
-                  min="0.10"
-                  max="0.80"
-                  step="0.05"
-                  value={nightRedLightOpacity}
-                  onChange={(e) => {
-                    setNightRedLightOpacity(Number(e.target.value));
-                    if (!nightRedLightEnabled) setNightRedLightEnabled(true);
-                  }}
-                  aria-label="Intensidad de luz roja nocturna"
-                  className="w-full accent-[#D4AF37]"
-                />
+
+                <div
+                  role="radiogroup"
+                  aria-label="Efecto al pasar de página / capítulo"
+                  className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2"
+                >
+                  {PAGE_TURN_EFFECT_OPTIONS.map((opt) => {
+                    const selected = pageTurnEffect === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => {
+                          setPageTurnEffect(opt.id);
+                          triggerPageTurnEffect(opt.id, 'forward');
+                        }}
+                        className={`min-h-[44px] rounded-xl px-3 py-2 text-left border transition-colors flex items-center justify-between gap-2 ${
+                          selected
+                            ? 'border-[#D4AF37] bg-[#5C1624] text-[#F5EFE6]'
+                            : 'border-[#3B161E] bg-[#0B090A] text-[#C9BFAF] hover:border-[#D4AF37]/50'
+                        }`}
+                      >
+                        <span className="text-[11px] font-medium leading-tight">
+                          {opt.label}
+                        </span>
+                        {selected && <Check className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -1412,10 +1556,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Main Reading Canvas (protected against right-click & bulk copying) */}
       <main
-        className={`max-w-2xl mx-auto px-5 sm:px-8 ${
+        className={`relative max-w-2xl mx-auto px-5 sm:px-8 ${
           immersiveMode ? 'pt-14 sm:pt-16 pb-16' : 'pt-10'
         } space-y-14 transition-opacity duration-200 ${
-          chapterTransitioning ? 'opacity-40' : 'opacity-100'
+          chapterTransitioning ? 'opacity-50' : 'opacity-100'
         }`}
         onMouseUp={handleTextSelection}
         onTouchStart={(e) => {
@@ -1450,6 +1594,35 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           );
         }}
       >
+        <PageTurnTransitionStage
+          outgoing={outgoingPage}
+          isLightPaper={isLightPaper}
+          fontClass={fontClass}
+          fontSize={fontSize}
+          lineHeight={lineHeight}
+          onAnimationComplete={() => setOutgoingPage(null)}
+        />
+
+        <motion.div
+          key={`stage_${pageTransitionKey}_${activeChapter?.id || 'empty'}`}
+          initial={
+            pageTransitionKey === 0
+              ? false
+              : pageTurnEffect === 'smooth'
+                ? { opacity: 0, x: transitionDirection === 'forward' ? 24 : -24 }
+                : pageTurnEffect === 'fire'
+                  ? { opacity: 0.25, scale: 0.99 }
+                  : pageTurnEffect === 'crumple'
+                    ? { opacity: 0.2, scale: 0.95 }
+                    : { opacity: 0.35 }
+          }
+          animate={{ opacity: 1, x: 0, scale: 1 }}
+          transition={{
+            duration: pageTurnEffect === 'smooth' ? 0.22 : 0.48,
+            ease: [0.16, 1, 0.3, 1],
+          }}
+          className="space-y-14"
+        >
         {chaptersToRender.map((chapter) => (
           <article key={chapter.id} className="space-y-6">
             <div className="border-b pb-5" style={{ borderColor: isLightPaper ? '#D6CEBE' : '#2E161C' }}>
@@ -1679,16 +1852,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </article>
         ))}
 
+        </motion.div>
+
         {/* Navegación de capítulos y progreso (oculta en Modo Inmersivo) */}
         {!immersiveMode && !marathonMode && novel.chapters.length > 1 && (
           <div className="flex items-center justify-between gap-4 pt-6 border-t border-[#3B161E]">
             <button
               disabled={chapterIndex === 0}
-              onClick={() => {
-                setChapterIndex((i) => Math.max(0, i - 1));
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="flex items-center gap-2 rounded-xl border border-[#3B161E] bg-[#140F11] px-4 py-2.5 text-xs font-medium text-[#F5EFE6] disabled:opacity-35"
+              onClick={() => smoothSwitchChapter(chapterIndex - 1)}
+              className="flex items-center gap-2 rounded-xl border border-[#3B161E] bg-[#140F11] px-4 py-2.5 text-xs font-medium text-[#F5EFE6] disabled:opacity-35 min-h-[44px]"
             >
               <ChevronLeft className="w-4 h-4 text-[#D4AF37]" />
               <span>Anterior</span>
@@ -1700,11 +1872,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
             <button
               disabled={chapterIndex >= novel.chapters.length - 1}
-              onClick={() => {
-                setChapterIndex((i) => Math.min(novel.chapters.length - 1, i + 1));
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="flex items-center gap-2 rounded-xl bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B090A] disabled:opacity-35"
+              onClick={() => smoothSwitchChapter(chapterIndex + 1)}
+              className="flex items-center gap-2 rounded-xl bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B090A] disabled:opacity-35 min-h-[44px]"
             >
               <span>Siguiente capítulo</span>
               <ChevronRight className="w-4 h-4" />
@@ -1894,7 +2063,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               ) : (
                 paragraphComments.map((c) => (
                   <div key={c.id} className="rounded-xl border border-[#2B141A] bg-[#0B090A] p-3.5">
-                    <div className="flex items-center justify-between text-xs mb-1">
+                    <div className="flex items-center justify-between gap-2 text-xs mb-1">
                       <span className="font-semibold text-[#D4AF37]">
                         {c.authorName}
                         {c.isSpoilerOrReread && (
@@ -1903,7 +2072,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           </span>
                         )}
                       </span>
-                      <span className="text-[#8D7D72]">{c.createdAt}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[#8D7D72]">{c.createdAt}</span>
+                        {onReportComment && (
+                          <button
+                            type="button"
+                            onClick={() => onReportComment(c.id, c.authorName, c.text)}
+                            className="inline-flex items-center gap-1 rounded border border-[#3B161E] px-2 py-0.5 text-[10px] text-[#C9BFAF] hover:border-[#D4AF37] hover:text-[#D4AF37]"
+                            title="Denunciar comentario"
+                          >
+                            <Flag className="w-2.5 h-2.5" />
+                            <span>Denunciar comentario</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {c.quoteSnippet && (
                       <p className="text-[11px] italic text-[#A89A8E] mb-1.5">
@@ -1919,7 +2101,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                setCommentModError(null);
                 if (!commentInput.trim()) return;
+                const check = moderateCommentText(commentInput, {
+                  isMarkedSpoiler: commentIsSpoiler,
+                });
+                if (!check.allowed) {
+                  setCommentModError(check.reason);
+                  if (check.severity === 'zero_tolerance' && onAccountSuspended) {
+                    onAccountSuspended(check.violatedLaw, check.reason);
+                  }
+                  return;
+                }
                 onAddComment(
                   novel.id,
                   activeCommentTarget.chapterId,
@@ -1933,6 +2126,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               }}
               className="p-4 border-t border-[#3B161E] bg-[#0B090A] space-y-2.5"
             >
+              <p className="rounded-lg border border-[#3B161E] bg-[#140F11] px-3 py-2 text-[11px] leading-relaxed text-[#C9BFAF]">
+                {COMMENT_MODERATION_REMINDER}
+              </p>
+
               <label className="flex items-center gap-2 text-[11px] text-[#C9BFAF] cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1943,11 +2140,20 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 <span>Marcar como comentario de relectura / contiene pistas del final</span>
               </label>
 
+              {commentModError && (
+                <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-[11px] text-red-200">
+                  {commentModError}
+                </div>
+              )}
+
               <div className="flex gap-2">
                 <input
                   type="text"
                   value={commentInput}
-                  onChange={(e) => setCommentInput(e.target.value)}
+                  onChange={(e) => {
+                    setCommentInput(e.target.value);
+                    if (commentModError) setCommentModError(null);
+                  }}
                   placeholder={`Comentar como ${readerName}...`}
                   className="flex-1 rounded-lg border border-[#3B161E] bg-[#140F11] px-3 py-2 text-xs text-[#F5EFE6] focus:border-[#D4AF37] focus:outline-none"
                 />

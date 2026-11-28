@@ -17,6 +17,7 @@ import {
   MessageSquareQuote,
   Moon,
   Search,
+  ShieldCheck,
   Shuffle,
   Sparkles,
   UserPlus,
@@ -86,6 +87,32 @@ function normalizeSearchText(value: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim();
+}
+
+function getNovelCategories(novel: Novel): Array<Exclude<NovelCategory, 'Todas'>> {
+  const list: Array<Exclude<NovelCategory, 'Todas'>> = [
+    novel.category,
+    ...(novel.secondaryCategories ?? []),
+  ];
+  if (novel.isAdult && !list.includes('+18')) {
+    list.push('+18');
+  }
+  return Array.from(new Set(list));
+}
+
+function novelMatchesCategory(novel: Novel, category: NovelCategory): boolean {
+  if (category === 'Todas') return true;
+  if (category === '+18') {
+    return Boolean(
+      novel.isAdult ||
+        novel.category === '+18' ||
+        novel.secondaryCategories?.includes('+18'),
+    );
+  }
+  return (
+    novel.category === category ||
+    Boolean(novel.secondaryCategories?.includes(category))
+  );
 }
 
 export const ExploreView: React.FC<ExploreViewProps> = ({
@@ -198,11 +225,11 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       Poesía: 0,
     };
     for (const n of visibleNovels) {
-      if (n.category in counts) {
-        counts[n.category] += 1;
-      }
-      if (n.isAdult) {
-        counts['+18'] += 1;
+      for (const cat of CATEGORIES) {
+        if (cat === 'Todas') continue;
+        if (novelMatchesCategory(n, cat)) {
+          counts[cat] += 1;
+        }
       }
     }
     return counts;
@@ -211,18 +238,36 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   const filteredNovels = useMemo(() => {
     const q = normalizeSearchText(search);
     const list = visibleNovels.filter((n) => {
-      const matchesCat =
-        selectedCategory === 'Todas' ||
-        (selectedCategory === '+18' ? n.isAdult : n.category === selectedCategory);
+      const matchesCat = novelMatchesCategory(n, selectedCategory);
       const matchesSearch =
         !q ||
         normalizeSearchText(n.title).includes(q) ||
         normalizeSearchText(n.authorName).includes(q) ||
-        (n.coAuthorName ? normalizeSearchText(n.coAuthorName).includes(q) : false);
+        (n.coAuthorName ? normalizeSearchText(n.coAuthorName).includes(q) : false) ||
+        (n.tropes ?? []).some((t) => normalizeSearchText(t).includes(q)) ||
+        getNovelCategories(n).some((c) => normalizeSearchText(c).includes(q));
       return matchesCat && matchesSearch;
     });
-    return [...list].sort((a, b) => Number(Boolean(b.isFeatured)) - Number(Boolean(a.isFeatured)));
+    return [...list].sort((a, b) => {
+      const aPublic = Boolean(a.isPublicDomain);
+      const bPublic = Boolean(b.isPublicDomain);
+      if (aPublic !== bPublic) return aPublic ? 1 : -1;
+      const featuredDiff = Number(Boolean(b.isFeatured)) - Number(Boolean(a.isFeatured));
+      if (featuredDiff !== 0) return featuredDiff;
+      const founderDiff = Number(Boolean(b.authorIsFounder)) - Number(Boolean(a.authorIsFounder));
+      if (founderDiff !== 0) return founderDiff;
+      return (b.publishedAt || '').localeCompare(a.publishedAt || '');
+    });
   }, [visibleNovels, selectedCategory, search]);
+
+  const originalNovels = useMemo(
+    () => filteredNovels.filter((n) => !n.isPublicDomain),
+    [filteredNovels],
+  );
+  const publicDomainNovels = useMemo(
+    () => filteredNovels.filter((n) => Boolean(n.isPublicDomain)),
+    [filteredNovels],
+  );
 
   const hasActiveFilter = selectedCategory !== 'Todas' || search.trim().length > 0;
 
@@ -419,163 +464,394 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {filteredNovels.map((novel) => {
-              const isOffline = downloadedNovelIds.includes(novel.id);
-              const novelReviews = reviews.filter((r) => r.novelId === novel.id);
-              const topVibes = Array.from(
-                new Set(novelReviews.flatMap((r) => r.vibes)),
-              ).slice(0, 3);
-              const savedMark = bookmarks[novel.id];
-
-              return (
-                <article
-                  key={novel.id}
-                  className="rounded-2xl border border-[#3B161E] bg-[#140F11] overflow-hidden flex flex-col sm:flex-row transition-colors hover:border-[#D4AF37]/40"
-                >
-                  <div className="sm:w-48 shrink-0 bg-[#1B0D12] relative aspect-[3/4] sm:aspect-auto">
-                    <img
-                      src={resolveSafeCoverUrl(
-                        novel.coverUrl,
-                        novel.title,
-                        novel.authorName,
-                        novel.category,
-                      )}
-                      alt={`Portada de ${novel.title}`}
-                      referrerPolicy="no-referrer"
-                      onError={(e) =>
-                        handleImgFallback(
-                          e,
-                          getLocalCoverFallback(novel.category),
-                        )
-                      }
-                      className="w-full h-full object-cover"
-                    />
+          <div className="space-y-8">
+            {/* Espacio destacado arriba para las historias originales de nuestros Escritores y Escritoras Fundadores */}
+            {originalNovels.length > 0 ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
+                    <Crown className="w-4 h-4 fill-[#D4AF37]/25" />
+                    <span>Historias Originales · Escritores y Escritoras Fundadores</span>
                   </div>
-                  <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#D4AF37] mb-1.5">
-                        {novel.isFeatured && (
-                          <>
-                            <span className="font-semibold">Destacada</span>
-                            <span aria-hidden="true">·</span>
-                          </>
-                        )}
-                        <span>{novel.category}</span>
-                        {novel.isAdult && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>+18</span>
-                          </>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-tabular">{novel.chapters.length} capítulos</span>
-                      </div>
-
-                      <h3 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5EFE6] leading-tight">
-                        {novel.title}
-                      </h3>
-
-                      <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-[#C9BFAF]">
-                        <span>
-                          {novel.authorName}
-                          {novel.coAuthorName ? ` & ${novel.coAuthorName}` : ''}
-                        </span>
-                        {novel.authorIsFounder && (
-                          <span className="inline-flex items-center gap-1 text-[#D4AF37]">
-                            <Crown className="w-3 h-3" />
-                            Autor/a Fundador/a
-                          </span>
-                        )}
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-tabular">
-                          ★ {novel.rating.toFixed(1).replace('.', ',')}
-                        </span>
-                      </div>
-
-                      {(() => {
-                        const mergedTropes = Array.from(
-                          new Set([...(novel.tropes ?? []), ...topVibes]),
-                        ).slice(0, 4);
-                        return mergedTropes.length > 0 ? (
-                          <p className="mt-2 text-[11px] font-medium text-[#D4AF37]">
-                            Tropes y Vibras: {mergedTropes.join(' · ')}
-                          </p>
-                        ) : null;
-                      })()}
-
-                      {novel.triggerWarnings && novel.triggerWarnings.length > 0 && (
-                        <p className="mt-1 text-[11px] text-amber-300/90">
-                          <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5" />
-                          Advertencias: {novel.triggerWarnings.join(' · ')}
-                        </p>
-                      )}
-
-                      <p className="mt-2.5 text-xs leading-relaxed text-[#A89A8E] line-clamp-3">
-                        {novel.synopsis}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#251116]">
-                      <button
-                        onClick={() =>
-                          handleSelectNovelToRead(novel, savedMark?.chapterIndex ?? 0)
+                  {onGoToWrite && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isAuthenticated) {
+                          onRequireAuth();
+                          return;
                         }
-                        className="flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
-                      >
-                        <BookOpen className="w-3.5 h-3.5" />
-                        <span>
-                          {!isAuthenticated
-                            ? 'Ver sinopsis y leer'
-                            : savedMark
-                              ? `Continuar (Cap. ${savedMark.chapterIndex + 1})`
-                              : 'Leer obra'}
-                        </span>
-                      </button>
+                        onGoToWrite();
+                      }}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#D4AF37] hover:underline"
+                    >
+                      <Feather className="w-3.5 h-3.5" />
+                      <span>Publicar mi historia</span>
+                    </button>
+                  )}
+                </div>
 
-                      <button
-                        onClick={() => onOpenReviews(novel)}
-                        className="flex items-center gap-1.5 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:border-[#D4AF37]/50 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
-                      >
-                        <MessageSquareQuote className="w-3.5 h-3.5 text-[#D4AF37]" />
-                        <span>Reseñas y Vibras ({novelReviews.length})</span>
-                      </button>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {originalNovels.map((novel) => {
+                    const isOffline = downloadedNovelIds.includes(novel.id);
+                    const novelReviews = reviews.filter((r) => r.novelId === novel.id);
+                    const topVibes = Array.from(
+                      new Set(novelReviews.flatMap((r) => r.vibes)),
+                    ).slice(0, 3);
+                    const savedMark = bookmarks[novel.id];
+                    const displayCategories = getNovelCategories(novel).filter((c) => c !== '+18');
 
-                      <button
-                        onClick={() => onOpenCharacterStudio(novel.id)}
-                        className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/40 bg-[#5C1624] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:bg-[#701B2D] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                    return (
+                      <article
+                        key={novel.id}
+                        className="rounded-2xl border border-[#D4AF37]/35 bg-[#140F11] overflow-hidden flex flex-col sm:flex-row transition-colors hover:border-[#D4AF37]/70"
                       >
-                        <GitFork className="w-3.5 h-3.5 text-[#D4AF37]" />
-                        <span>Personajes</span>
-                      </button>
+                        <div className="sm:w-48 shrink-0 bg-[#1B0D12] relative aspect-[3/4] sm:aspect-auto">
+                          <img
+                            src={resolveSafeCoverUrl(
+                              novel.coverUrl,
+                              novel.title,
+                              novel.authorName,
+                              novel.category,
+                            )}
+                            alt={`Portada de ${novel.title}`}
+                            referrerPolicy="no-referrer"
+                            onError={(e) =>
+                              handleImgFallback(
+                                e,
+                                getLocalCoverFallback(novel.category),
+                              )
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-[#D4AF37] mb-1.5">
+                              {novel.isFeatured && (
+                                <>
+                                  <span className="font-semibold">Destacada</span>
+                                  <span aria-hidden="true">·</span>
+                                </>
+                              )}
+                              <span>{displayCategories.join(' · ')}</span>
+                              {novel.isAdult && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>+18</span>
+                                </>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">{novel.chapters.length} capítulos</span>
+                            </div>
 
-                      <button
-                        onClick={() => onDownloadOffline(novel)}
-                        className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
-                          isOffline
-                            ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
-                            : 'border-[#3B161E] bg-[#0B090A] text-[#C9BFAF] hover:border-[#D4AF37]/50'
-                        }`}
-                        title="Guardar novela completa en el dispositivo para leer sin internet"
-                      >
-                        {isOffline ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5 text-[#D4AF37]" />}
-                        <span>{isOffline ? 'Offline listo' : 'Guardar offline'}</span>
-                      </button>
+                            <h3 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5EFE6] leading-tight">
+                              {novel.title}
+                            </h3>
 
-                      <button
-                        type="button"
-                        onClick={() => onReportNovel(novel.id, novel.title)}
-                        className="p-2 rounded-lg border border-[#3B161E] bg-[#0B090A] text-[#9C8D80] hover:text-red-400 hover:border-red-500/40 transition-colors min-h-[40px]"
-                        title="Denunciar obra o infracción de copyright"
-                        aria-label={`Denunciar ${novel.title}`}
-                      >
-                        <Flag className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                            <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-[#C9BFAF]">
+                              <span>
+                                {novel.authorName}
+                                {novel.coAuthorName ? ` & ${novel.coAuthorName}` : ''}
+                              </span>
+                              {novel.authorIsFounder && (
+                                <span className="inline-flex items-center gap-1 text-[#D4AF37]">
+                                  <Crown className="w-3 h-3" />
+                                  Autor/a Fundador/a
+                                </span>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">
+                                ★ {novel.rating.toFixed(1).replace('.', ',')}
+                              </span>
+                            </div>
+
+                            {(() => {
+                              const mergedTropes = Array.from(
+                                new Set([...(novel.tropes ?? []), ...topVibes]),
+                              ).slice(0, 4);
+                              return mergedTropes.length > 0 ? (
+                                <p className="mt-2 text-[11px] font-medium text-[#D4AF37]">
+                                  Tropes y Vibras: {mergedTropes.join(' · ')}
+                                </p>
+                              ) : null;
+                            })()}
+
+                            {novel.triggerWarnings && novel.triggerWarnings.length > 0 && (
+                              <p className="mt-1 text-[11px] text-amber-300/90">
+                                <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5" />
+                                Advertencias: {novel.triggerWarnings.join(' · ')}
+                              </p>
+                            )}
+
+                            <p className="mt-2.5 text-xs leading-relaxed text-[#A89A8E] line-clamp-3">
+                              {novel.synopsis}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#251116]">
+                            <button
+                              onClick={() =>
+                                handleSelectNovelToRead(novel, savedMark?.chapterIndex ?? 0)
+                              }
+                              className="flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <BookOpen className="w-3.5 h-3.5" />
+                              <span>
+                                {!isAuthenticated
+                                  ? 'Ver sinopsis y leer'
+                                  : savedMark
+                                    ? `Continuar (Cap. ${savedMark.chapterIndex + 1})`
+                                    : 'Leer obra'}
+                              </span>
+                            </button>
+
+                            <button
+                              onClick={() => onOpenReviews(novel)}
+                              className="flex items-center gap-1.5 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:border-[#D4AF37]/50 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <MessageSquareQuote className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              <span>Reseñas y Vibras ({novelReviews.length})</span>
+                            </button>
+
+                            <button
+                              onClick={() => onOpenCharacterStudio(novel.id)}
+                              className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/40 bg-[#5C1624] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:bg-[#701B2D] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <GitFork className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              <span>Personajes</span>
+                            </button>
+
+                            <button
+                              onClick={() => onDownloadOffline(novel)}
+                              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                                isOffline
+                                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+                                  : 'border-[#3B161E] bg-[#0B090A] text-[#C9BFAF] hover:border-[#D4AF37]/50'
+                              }`}
+                              title="Guardar novela completa en el dispositivo para leer sin internet"
+                            >
+                              {isOffline ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5 text-[#D4AF37]" />}
+                              <span>{isOffline ? 'Offline listo' : 'Guardar offline'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onReportNovel(novel.id, novel.title)}
+                              className="p-2 rounded-lg border border-[#3B161E] bg-[#0B090A] text-[#9C8D80] hover:text-red-400 hover:border-red-500/40 transition-colors min-h-[40px]"
+                              title="Denunciar obra o infracción de copyright"
+                              aria-label={`Denunciar ${novel.title}`}
+                            >
+                              <Flag className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-[#D4AF37]/35 bg-gradient-to-r from-[#1C0B10] via-[#140F11] to-[#0B090A] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <Crown className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
+                      Espacio destacado para Escritores y Escritoras Fundadores
+                    </p>
+                    <p className="text-xs text-[#C9BFAF] mt-0.5">
+                      Las historias originales de nuestros autores y autoras fundadores aparecen siempre en primer lugar en{' '}
+                      <strong className="text-[#F5EFE6]">{selectedCategory}</strong>.
+                    </p>
                   </div>
-                </article>
-              );
-            })}
+                </div>
+                {onGoToWrite && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isAuthenticated) {
+                        onRequireAuth();
+                        return;
+                      }
+                      onGoToWrite();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] whitespace-nowrap"
+                  >
+                    <Feather className="w-3.5 h-3.5" />
+                    <span>Publicar mi historia</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Clásicos Literarios de Dominio Público (Sin Copyright) publicados oficialmente por Noctabooks */}
+            {publicDomainNovels.length > 0 && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#D4AF37]">
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                    <span>
+                      Clásicos de Dominio Público (Sin Copyright) · Publicados oficialmente por Noctabooks
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-[#9C8D80] font-mono-tabular">
+                    {publicDomainNovels.length} {publicDomainNovels.length === 1 ? 'clásico' : 'clásicos'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {publicDomainNovels.map((novel) => {
+                    const isOffline = downloadedNovelIds.includes(novel.id);
+                    const novelReviews = reviews.filter((r) => r.novelId === novel.id);
+                    const topVibes = Array.from(
+                      new Set(novelReviews.flatMap((r) => r.vibes)),
+                    ).slice(0, 3);
+                    const savedMark = bookmarks[novel.id];
+                    const displayCategories = getNovelCategories(novel).filter((c) => c !== '+18');
+
+                    return (
+                      <article
+                        key={novel.id}
+                        className="rounded-2xl border border-[#3B161E] bg-[#140F11] overflow-hidden flex flex-col sm:flex-row transition-colors hover:border-[#D4AF37]/40"
+                      >
+                        <div className="sm:w-48 shrink-0 bg-[#1B0D12] relative aspect-[3/4] sm:aspect-auto">
+                          <img
+                            src={resolveSafeCoverUrl(
+                              novel.coverUrl,
+                              novel.title,
+                              novel.authorName,
+                              novel.category,
+                            )}
+                            alt={`Portada de ${novel.title}`}
+                            referrerPolicy="no-referrer"
+                            onError={(e) =>
+                              handleImgFallback(
+                                e,
+                                getLocalCoverFallback(novel.category),
+                              )
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-[#D4AF37] mb-1.5">
+                              <span>{displayCategories.join(' · ')}</span>
+                              {novel.isAdult && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>+18</span>
+                                </>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">{novel.chapters.length} capítulos</span>
+                            </div>
+
+                            <h3 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5EFE6] leading-tight">
+                              {novel.title}
+                            </h3>
+
+                            <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-[#C9BFAF]">
+                              <span>{novel.authorName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-tabular">
+                                ★ {novel.rating.toFixed(1).replace('.', ',')}
+                              </span>
+                            </div>
+
+                            <p className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-[#E3D8CA]/90">
+                              <ShieldCheck className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
+                              <span>
+                                Dominio Público (Sin Copyright) · Publicada oficialmente por Noctabooks
+                              </span>
+                            </p>
+
+                            {(() => {
+                              const mergedTropes = Array.from(
+                                new Set([...(novel.tropes ?? []), ...topVibes]),
+                              ).slice(0, 4);
+                              return mergedTropes.length > 0 ? (
+                                <p className="mt-2 text-[11px] font-medium text-[#D4AF37]">
+                                  Etiquetas: {mergedTropes.join(' · ')}
+                                </p>
+                              ) : null;
+                            })()}
+
+                            {novel.triggerWarnings && novel.triggerWarnings.length > 0 && (
+                              <p className="mt-1 text-[11px] text-amber-300/90">
+                                <AlertTriangle className="w-3 h-3 inline mr-1 -mt-0.5" />
+                                Advertencias: {novel.triggerWarnings.join(' · ')}
+                              </p>
+                            )}
+
+                            <p className="mt-2.5 text-xs leading-relaxed text-[#A89A8E] line-clamp-3">
+                              {novel.synopsis}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#251116]">
+                            <button
+                              onClick={() =>
+                                handleSelectNovelToRead(novel, savedMark?.chapterIndex ?? 0)
+                              }
+                              className="flex items-center gap-1.5 rounded-lg bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <BookOpen className="w-3.5 h-3.5" />
+                              <span>
+                                {!isAuthenticated
+                                  ? 'Ver sinopsis y leer'
+                                  : savedMark
+                                    ? `Continuar (Cap. ${savedMark.chapterIndex + 1})`
+                                    : 'Leer obra'}
+                              </span>
+                            </button>
+
+                            <button
+                              onClick={() => onOpenReviews(novel)}
+                              className="flex items-center gap-1.5 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:border-[#D4AF37]/50 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <MessageSquareQuote className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              <span>Reseñas y Vibras ({novelReviews.length})</span>
+                            </button>
+
+                            <button
+                              onClick={() => onOpenCharacterStudio(novel.id)}
+                              className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/40 bg-[#5C1624] px-3 py-2 text-xs font-medium text-[#F5EFE6] hover:bg-[#701B2D] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+                            >
+                              <GitFork className="w-3.5 h-3.5 text-[#D4AF37]" />
+                              <span>Personajes</span>
+                            </button>
+
+                            <button
+                              onClick={() => onDownloadOffline(novel)}
+                              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                                isOffline
+                                  ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300'
+                                  : 'border-[#3B161E] bg-[#0B090A] text-[#C9BFAF] hover:border-[#D4AF37]/50'
+                              }`}
+                              title="Guardar novela completa en el dispositivo para leer sin internet"
+                            >
+                              {isOffline ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5 text-[#D4AF37]" />}
+                              <span>{isOffline ? 'Offline listo' : 'Guardar offline'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => onReportNovel(novel.id, novel.title)}
+                              className="p-2 rounded-lg border border-[#3B161E] bg-[#0B090A] text-[#9C8D80] hover:text-red-400 hover:border-red-500/40 transition-colors min-h-[40px]"
+                              title="Denunciar obra"
+                              aria-label={`Denunciar ${novel.title}`}
+                            >
+                              <Flag className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -959,7 +1235,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
               <span>Premios Mensuales (por género)</span>
             </div>
             <p className="text-xs leading-relaxed text-[#E3D8CA]">
-              La novela ganadora recibe el sello dorado <strong className="text-[#D4AF37]">«Ganadora del Mes»</strong> y lugar destacado en el Inicio durante todo el mes siguiente, y su autor o autora gana <strong className="text-[#F5EFE6]">1 mes de Noctabooks Plus gratis</strong> más difusión en nuestras redes.
+              La novela ganadora recibe el sello dorado <strong className="text-[#D4AF37]">«Ganadora del Mes»</strong> y lugar destacado en el Inicio durante todo el mes siguiente, y su autor o autora gana <strong className="text-[#F5EFE6]">1 mes de Noctabooks Plus gratis</strong> junto a{' '}
+              <strong className="text-[#D4AF37]">3 días completos de promoción y difusión destacada en nuestras redes sociales oficiales</strong>.
             </p>
           </div>
 
@@ -1177,10 +1454,16 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
               <div className="p-6 flex-1 flex flex-col justify-between gap-4">
                 <div>
                   <div className="flex items-start justify-between gap-3">
-                    <span className="text-[11px] uppercase tracking-widest text-[#D4AF37] font-semibold">
-                      {guestPreviewNovel.category}
-                      {guestPreviewNovel.isAdult ? ' · +18' : ''}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] uppercase tracking-widest text-[#D4AF37] font-semibold">
+                        {getNovelCategories(guestPreviewNovel).join(' · ')}
+                      </span>
+                      {guestPreviewNovel.isPublicDomain && (
+                        <span className="rounded-full border border-[#D4AF37]/35 bg-[#D4AF37]/10 px-2 py-0.5 text-[10px] font-medium text-[#E8CF7B]">
+                          Dominio Público · Sin Copyright
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => setGuestPreviewNovel(null)}
@@ -1196,6 +1479,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                   <p className="text-xs text-[#C9BFAF] mt-1">
                     {guestPreviewNovel.authorName}
                     {guestPreviewNovel.coAuthorName ? ` & ${guestPreviewNovel.coAuthorName}` : ''}
+                    {guestPreviewNovel.isPublicDomain
+                      ? ' · Publicada oficialmente por Noctabooks'
+                      : ''}
                   </p>
                   <p className="text-xs leading-relaxed text-[#E3D8CA] mt-4">
                     {guestPreviewNovel.synopsis}
@@ -1206,7 +1492,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                   <p className="text-[11px] text-[#A89A8E] flex items-center gap-1.5">
                     <Lock className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
                     <span>
-                      Para abrir capítulos completos y proteger los derechos de autor, verificá ser +18 con tu cuenta.
+                      {guestPreviewNovel.isPublicDomain
+                        ? 'Obra clásica de Dominio Público (Sin Copyright). Iniciá sesión (+18) para leer, subrayar y escuchar el audiolibro.'
+                        : 'Para abrir capítulos completos y proteger los derechos de autor, verificá ser +18 con tu cuenta.'}
                     </span>
                   </p>
                   <button

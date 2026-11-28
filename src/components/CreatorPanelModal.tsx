@@ -11,10 +11,13 @@ import {
   Eye,
   FileWarning,
   Heading2,
+  Inbox,
   Italic,
   KeyRound,
   List,
   Lock,
+  Mail,
+  MessageSquare,
   Minus,
   Plus,
   Quote,
@@ -39,6 +42,8 @@ import { CreatorAnalyticsWidget } from './CreatorAnalyticsWidget';
 import type {
   AppNotification,
   FounderCode,
+  HelpInboxCategory,
+  HelpInboxMessage,
   ModerationReport,
   Novel,
   PlatformConfig,
@@ -59,7 +64,16 @@ interface CreatorPanelModalProps {
   reports: ModerationReport[];
   founderCodes: FounderCode[];
   creatorNotifications: AppNotification[];
+  helpMessages?: HelpInboxMessage[];
   platformConfig: PlatformConfig;
+  initialTab?: CreatorTab;
+  gmailSession?: { connected: boolean; email: string | null };
+  gmailBusy?: boolean;
+  gmailStatusMsg?: string | null;
+  onConnectCreatorGmail?: () => Promise<void> | void;
+  onDisconnectCreatorGmail?: () => Promise<void> | void;
+  onSendPendingNotificationsToGmail?: () => Promise<void> | void;
+  onSendTestNotificationToGmail?: () => Promise<void> | void;
   onClose: () => void;
   onUpdateCreatorEmail: (email: string) => void;
   onToggleUserPlus: (userId: string) => void;
@@ -70,6 +84,7 @@ interface CreatorPanelModalProps {
   onRestoreCopyrightNovel: (novelId: string) => void;
   onDeleteNovel: (novelId: string) => void;
   onReportQuickAction: (reportId: string, action: ReportQuickAction) => void;
+  onReplyHelpMessage?: (msgId: string, replyText: string) => void;
   onGenerateFounderCode: () => FounderCode;
   onUpdatePlatformConfig: (next: PlatformConfig, options?: { silent?: boolean }) => void;
   onClearTestData?: () => void;
@@ -83,6 +98,7 @@ type CreatorTab =
   | 'usuarias'
   | 'codigos'
   | 'denuncias'
+  | 'buzon'
   | 'moderacion'
   | 'destacadas'
   | 'avisos'
@@ -96,7 +112,16 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
   reports,
   founderCodes,
   creatorNotifications,
+  helpMessages = [],
   platformConfig,
+  initialTab = 'usuarias',
+  gmailSession,
+  gmailBusy = false,
+  gmailStatusMsg,
+  onConnectCreatorGmail,
+  onDisconnectCreatorGmail,
+  onSendPendingNotificationsToGmail,
+  onSendTestNotificationToGmail,
   onClose,
   onUpdateCreatorEmail,
   onToggleUserPlus,
@@ -107,18 +132,28 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
   onRestoreCopyrightNovel,
   onDeleteNovel,
   onReportQuickAction,
+  onReplyHelpMessage,
   onGenerateFounderCode,
   onUpdatePlatformConfig,
   onClearTestData,
   onSendGlobalPush,
 }) => {
-  const [tab, setTab] = useState<CreatorTab>('usuarias');
-  const [reportGroupFilter, setReportGroupFilter] = useState<'all' | 'chapter' | 'profile'>('all');
+  const [tab, setTab] = useState<CreatorTab>(initialTab);
+  const [reportGroupFilter, setReportGroupFilter] = useState<
+    'all' | 'chapter' | 'profile' | 'comment'
+  >('all');
+  const [helpCategoryFilter, setHelpCategoryFilter] = useState<'all' | HelpInboxCategory>('all');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replySavedId, setReplySavedId] = useState<string | null>(null);
   const [emailInput, setEmailInput] = useState(creatorEmail);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [savedEmailMsg, setSavedEmailMsg] = useState(false);
   const [confirmClearTest, setConfirmClearTest] = useState(false);
   const [clearedTestMsg, setClearedTestMsg] = useState(false);
+
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     setEmailInput(creatorEmail);
@@ -143,7 +178,9 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
 
   const chapterReports = reports.filter((r) => r.targetType === 'chapter');
   const profileReports = reports.filter((r) => r.targetType === 'profile');
+  const commentReports = reports.filter((r) => r.targetType === 'comment');
   const pendingReportsCount = reports.filter((r) => r.status === 'Pendiente').length;
+  const pendingHelpCount = helpMessages.filter((m) => m.status === 'Pendiente').length;
 
   // Debounced autosave for Laws of Noctabooks & creator configuration
   useEffect(() => {
@@ -341,9 +378,15 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
               icon: ShieldAlert,
               primaryOnly: false,
             },
+            {
+              id: 'buzon',
+              label: `Pedidos y Propuestas (${pendingHelpCount > 0 ? `${pendingHelpCount} nuevos` : helpMessages.length})`,
+              icon: Inbox,
+              primaryOnly: false,
+            },
             { id: 'moderacion', label: `Moderar Novelas (${novels.length})`, icon: BookOpen, primaryOnly: false },
             { id: 'destacadas', label: 'Secciones Destacadas', icon: Star, primaryOnly: false },
-            { id: 'avisos', label: `Avisos y Push (${creatorNotifications.length})`, icon: Bell, primaryOnly: false },
+            { id: 'avisos', label: `Avisos, Push y Gmail (${creatorNotifications.length})`, icon: Bell, primaryOnly: false },
             { id: 'configuracion', label: 'Configuración de Creador/a', icon: Settings, primaryOnly: true },
           ]
             .filter((item) => isPrimaryCreator || !item.primaryOnly)
@@ -581,16 +624,19 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
                   </p>
                 </div>
 
-                <div className="inline-flex rounded-xl border border-[#3B161E] bg-[#140F11] p-1">
+                <div className="inline-flex flex-wrap rounded-xl border border-[#3B161E] bg-[#140F11] p-1">
                   {[
                     { id: 'all', label: `Todos (${reports.length})` },
                     { id: 'chapter', label: `Capítulos (${chapterReports.length})` },
                     { id: 'profile', label: `Perfiles (${profileReports.length})` },
+                    { id: 'comment', label: `Comentarios (${commentReports.length})` },
                   ].map((f) => (
                     <button
                       key={f.id}
                       type="button"
-                      onClick={() => setReportGroupFilter(f.id as 'all' | 'chapter' | 'profile')}
+                      onClick={() =>
+                        setReportGroupFilter(f.id as 'all' | 'chapter' | 'profile' | 'comment')
+                      }
                       className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         reportGroupFilter === f.id
                           ? 'bg-[#D4AF37] text-[#0B090A] font-semibold'
@@ -771,7 +817,247 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
                     )}
                   </section>
                 )}
+                {(reportGroupFilter === 'all' || reportGroupFilter === 'comment') && (
+                  <section className="lg:col-span-2 rounded-2xl border border-[#3B161E] bg-[#140F11] p-5 space-y-4">
+                    <div className="flex items-center justify-between border-b border-[#251116] pb-3">
+                      <div className="flex items-center gap-2 text-[#D4AF37]">
+                        <MessageSquare className="w-4 h-4" />
+                        <h4 className="font-display text-xl font-semibold text-[#F5EFE6]">
+                          Reportes de Comentarios y Reseñas
+                        </h4>
+                      </div>
+                      <span className="font-mono-tabular text-xs text-[#C9BFAF]">
+                        {commentReports.length} reporte(s)
+                      </span>
+                    </div>
+
+                    {commentReports.length === 0 ? (
+                      <p className="text-xs text-[#9C8D80]">
+                        Sin denuncias de comentarios registradas.
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {commentReports.map((rep) => (
+                          <article
+                            key={rep.id}
+                            className="rounded-xl border border-[#2B141A] bg-[#0B090A] p-4 space-y-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2 text-xs">
+                              <div>
+                                <p className="font-semibold text-[#D4AF37]">{rep.targetTitle}</p>
+                                <p className="text-[11px] text-[#9C8D80] font-mono-tabular mt-0.5">
+                                  Tipo: Comentario · {rep.createdAt}
+                                </p>
+                              </div>
+                              <span
+                                className={`text-[11px] font-semibold whitespace-nowrap ${
+                                  rep.status === 'Pendiente'
+                                    ? 'text-amber-300'
+                                    : rep.status === 'Usuario suspendido' ||
+                                        rep.status === 'Contenido eliminado'
+                                      ? 'text-red-300'
+                                      : 'text-emerald-300'
+                                }`}
+                              >
+                                {rep.status}
+                              </span>
+                            </div>
+
+                            <p className="text-xs leading-relaxed text-[#E3D8CA]">{rep.reason}</p>
+                            <p className="text-[11px] text-[#9C8D80]">
+                              Denunciante:{' '}
+                              <span className="font-mono-tabular">{rep.reporterEmail}</span>
+                            </p>
+                            {rep.actionNote && (
+                              <p className="text-[11px] text-[#D4AF37]">{rep.actionNote}</p>
+                            )}
+
+                            <div className="flex flex-wrap gap-2 pt-2 border-t border-[#1D0E12]">
+                              <button
+                                type="button"
+                                onClick={() => onReportQuickAction(rep.id, 'advertencia')}
+                                className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/50 bg-[#140F11] px-2.5 py-1.5 text-[11px] font-medium text-[#D4AF37] hover:bg-[#5C1624]/40"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                <span>Advertencia interna</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onReportQuickAction(rep.id, 'resuelta')}
+                                className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-2.5 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-900/50"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Marcar resuelta</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onReportQuickAction(rep.id, 'suspender_usuario')}
+                                className="flex items-center gap-1.5 rounded-lg border border-red-500/60 bg-red-950/50 px-2.5 py-1.5 text-[11px] font-medium text-red-200 hover:bg-red-900/60"
+                              >
+                                <UserX className="w-3.5 h-3.5" />
+                                <span>Suspender usuario</span>
+                              </button>
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
               </div>
+            </div>
+          )}
+
+          {/* Tab Buzón: Pedidos, Propuestas y Mensajes para la Creadora */}
+          {tab === 'buzon' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-2xl font-semibold text-[#F5EFE6]">
+                    Pedidos, Propuestas y Mensajes Directos
+                  </h3>
+                  <p className="text-xs text-[#C9BFAF]">
+                    Leé los pedidos de funciones o temáticas nuevas, reportes de fallos y propuestas enviados desde el Centro de Ayuda y respondé directo a la campanita de cada usuario/a.
+                  </p>
+                </div>
+
+                <div className="inline-flex flex-wrap rounded-xl border border-[#3B161E] bg-[#140F11] p-1">
+                  {[
+                    { id: 'all', label: `Todos (${helpMessages.length})` },
+                    { id: 'mensaje', label: 'Mensajes' },
+                    { id: 'funcion', label: 'Funciones' },
+                    { id: 'error', label: 'Errores' },
+                    { id: 'colaboracion', label: 'Propuestas' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() =>
+                        setHelpCategoryFilter(f.id as 'all' | HelpInboxCategory)
+                      }
+                      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        helpCategoryFilter === f.id
+                          ? 'bg-[#D4AF37] text-[#0B090A] font-semibold'
+                          : 'text-[#C9BFAF] hover:text-[#F5EFE6]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {helpMessages.filter(
+                (m) => helpCategoryFilter === 'all' || m.category === helpCategoryFilter,
+              ).length === 0 ? (
+                <div className="rounded-xl border border-[#3B161E] bg-[#140F11] p-6 text-center text-xs text-[#C9BFAF]">
+                  No hay mensajes en esta categoría del buzón por el momento.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {helpMessages
+                    .filter(
+                      (m) => helpCategoryFilter === 'all' || m.category === helpCategoryFilter,
+                    )
+                    .map((msg) => {
+                      const draftVal = replyDrafts[msg.id] ?? '';
+                      const categoryLabel =
+                        msg.category === 'funcion'
+                          ? 'Pedido de función'
+                          : msg.category === 'error'
+                            ? 'Reporte de error'
+                            : msg.category === 'colaboracion'
+                              ? 'Propuesta / Colaboración'
+                              : 'Mensaje directo';
+                      return (
+                        <article
+                          key={msg.id}
+                          className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-5 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <span className="inline-block rounded border border-[#D4AF37]/40 bg-[#5C1624]/60 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#D4AF37] mb-1.5">
+                                {categoryLabel}
+                              </span>
+                              <h4 className="font-display text-xl font-semibold text-[#F5EFE6]">
+                                {msg.subject}
+                              </h4>
+                              <p className="text-[11px] text-[#9C8D80] mt-0.5">
+                                De <strong className="text-[#E3D8CA]">{msg.senderName}</strong> (
+                                <span className="font-mono-tabular">{msg.senderEmail}</span>) ·{' '}
+                                {msg.createdAt}
+                              </p>
+                            </div>
+                            <span
+                              className={`text-xs font-semibold ${
+                                msg.status === 'Respondido'
+                                  ? 'text-emerald-300'
+                                  : 'text-amber-300'
+                              }`}
+                            >
+                              {msg.status}
+                            </span>
+                          </div>
+
+                          <p className="text-xs leading-relaxed text-[#E3D8CA] rounded-xl border border-[#251116] bg-[#0B090A] p-3.5">
+                            {msg.message}
+                          </p>
+
+                          {msg.creatorReply && (
+                            <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-3.5 space-y-1">
+                              <p className="text-[11px] font-semibold text-emerald-300">
+                                Tu respuesta enviada ({msg.repliedAt || 'Reciente'}):
+                              </p>
+                              <p className="text-xs leading-relaxed text-[#F5EFE6]">
+                                {msg.creatorReply}
+                              </p>
+                            </div>
+                          )}
+
+                          {onReplyHelpMessage && (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                if (!draftVal.trim()) return;
+                                onReplyHelpMessage(msg.id, draftVal.trim());
+                                setReplyDrafts((prev) => ({ ...prev, [msg.id]: '' }));
+                                setReplySavedId(msg.id);
+                                setTimeout(() => setReplySavedId(null), 2200);
+                              }}
+                              className="flex flex-col sm:flex-row gap-2 pt-1"
+                            >
+                              <input
+                                type="text"
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setReplyDrafts((prev) => ({
+                                    ...prev,
+                                    [msg.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={
+                                  msg.creatorReply
+                                    ? 'Enviar una respuesta adicional...'
+                                    : 'Escribí tu respuesta para notificar al usuario/a...'
+                                }
+                                className="flex-1 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-xs text-[#F5EFE6] focus:border-[#D4AF37] focus:outline-none"
+                              />
+                              <button
+                                type="submit"
+                                className="flex items-center justify-center gap-1.5 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] whitespace-nowrap"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>
+                                  {replySavedId === msg.id ? 'Respondido ✓' : 'Responder'}
+                                </span>
+                              </button>
+                            </form>
+                          )}
+                        </article>
+                      );
+                    })}
+                </div>
+              )}
             </div>
           )}
 
@@ -887,9 +1173,89 @@ export const CreatorPanelModal: React.FC<CreatorPanelModalProps> = ({
             </div>
           )}
 
-          {/* Tab 5: Notificaciones Directas para la Creadora + Envío Web Push Global */}
+          {/* Tab 5: Notificaciones Directas para la Creadora + Gmail + Envío Web Push Global */}
           {tab === 'avisos' && (
             <div className="space-y-5">
+              {/* Reenvío automático a Gmail de Creadora vía FormSubmit (sin SMTP ni claves) */}
+              {isPrimaryCreator && (
+                <div className="rounded-2xl border border-[#D4AF37]/45 bg-gradient-to-br from-[#1C0B10] via-[#140F11] to-[#0B090A] p-5 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="space-y-1 max-w-2xl">
+                      <div className="flex items-center gap-2 text-[#D4AF37] text-xs font-semibold uppercase tracking-wider">
+                        <Mail className="w-4 h-4" />
+                        <span>Notificaciones automáticas a tu Gmail (FormSubmit)</span>
+                      </div>
+                      <h4 className="font-display text-xl font-semibold text-[#F5EFE6]">
+                        Envío directo sin SMTP, API keys ni secretos
+                      </h4>
+                      <p className="text-xs leading-relaxed text-[#C9BFAF]">
+                        Cada vez que alguien envíe un mensaje en <strong className="text-[#F5EFE6]">Pedidos y Propuestas</strong>, cree una <strong className="text-[#F5EFE6]">cuenta nueva</strong>, publique una <strong className="text-[#F5EFE6]">novela o capítulo</strong> o mande una <strong className="text-[#F5EFE6]">denuncia</strong>, los detalles se envían automáticamente a{' '}
+                        <strong className="text-[#D4AF37] font-mono-tabular">
+                          {gmailSession?.email || creatorEmail}
+                        </strong>{' '}
+                        y quedan guardados en esta campanita interna.
+                      </p>
+                      <p className="text-[11px] text-[#9C8D80]">
+                        La primera vez que uses FormSubmit con este Gmail, revisá tu bandeja (o Spam) y hacé clic una sola vez en «Activate Form» para confirmar la casilla.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {onSendPendingNotificationsToGmail && (
+                        <button
+                          type="button"
+                          disabled={
+                            gmailBusy ||
+                            creatorNotifications.filter((n) => !n.gmailForwarded).length === 0
+                          }
+                          onClick={() => onSendPendingNotificationsToGmail()}
+                          className="rounded-lg bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] disabled:opacity-45"
+                        >
+                          {gmailBusy
+                            ? 'Enviando...'
+                            : `Enviar pendientes (${creatorNotifications.filter((n) => !n.gmailForwarded).length})`}
+                        </button>
+                      )}
+                      {onSendTestNotificationToGmail && (
+                        <button
+                          type="button"
+                          disabled={gmailBusy}
+                          onClick={() => onSendTestNotificationToGmail()}
+                          className="rounded-lg border border-[#D4AF37]/50 bg-[#0B090A] px-3.5 py-2 text-xs font-medium text-[#D4AF37] hover:bg-[#5C1624]/40 disabled:opacity-50"
+                        >
+                          {gmailBusy ? 'Enviando...' : 'Probar envío a Gmail'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-[#3B161E]">
+                    <input
+                      type="email"
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="tu_gmail@gmail.com"
+                      className="flex-1 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3.5 py-2 text-xs text-[#F5EFE6] placeholder-[#6E625B] focus:border-[#D4AF37] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = emailInput.trim().toLowerCase();
+                        if (!clean || !clean.includes('@')) return;
+                        onUpdateCreatorEmail(clean);
+                      }}
+                      className="rounded-lg border border-[#D4AF37]/40 bg-[#5C1624] px-3.5 py-2 text-xs font-semibold text-[#F5EFE6] hover:bg-[#701B2D]"
+                    >
+                      Guardar Gmail receptor
+                    </button>
+                  </div>
+
+                  {gmailStatusMsg && (
+                    <p className="text-xs text-[#D4AF37]">{gmailStatusMsg}</p>
+                  )}
+                </div>
+              )}
+
               {onSendGlobalPush && isPrimaryCreator && (
                 <form
                   onSubmit={async (e) => {

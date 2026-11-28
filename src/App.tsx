@@ -5,17 +5,21 @@ import {
   Compass,
   Crown,
   Feather,
+  LifeBuoy,
   Lock,
   Moon,
   Radio,
   ShieldCheck,
   User,
+  Volume2,
+  X,
 } from 'lucide-react';
 import { AuthGateModal } from './components/AuthGateModal';
 import { BookReviewsModal } from './components/BookReviewsModal';
 import { CharacterStudioModal } from './components/CharacterStudioModal';
 import { CreatorPanelModal, type ReportQuickAction } from './components/CreatorPanelModal';
 import { ExploreView } from './components/ExploreView';
+import { HelpCenterModal } from './components/HelpCenterModal';
 import { LibraryView } from './components/LibraryView';
 import { LiveView } from './components/LiveView';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
@@ -58,6 +62,8 @@ import type {
   FanClubPost,
   FounderAuthor,
   FounderCode,
+  HelpInboxCategory,
+  HelpInboxMessage,
   LibraryEntry,
   LiveRoom,
   ModerationReport,
@@ -69,6 +75,7 @@ import type {
   ReadingGoal,
   ReadingList,
   ReadingStreakState,
+  SavedQuoteCard,
   SceneDividerStyle,
   ScheduledRelease,
   TextHighlight,
@@ -82,6 +89,19 @@ import {
   type SwPushNotificationRecord,
   syncPushSubscriptionEmail,
 } from './utils/pushNotifications';
+import {
+  connectCreatorGmail,
+  disconnectCreatorGmail,
+  type GmailSessionState,
+  initGmailAuthListener,
+} from './utils/gmailNotifier';
+import { sendCreatorNotificationViaFormSubmit } from './utils/formSubmitNotifier';
+import {
+  getInAppAlertsEnabled,
+  IN_APP_VISUAL_ALERT_EVENT,
+  type InAppVisualAlertPayload,
+  triggerInAppVisualAlert,
+} from './utils/inAppAlerts';
 import {
   clearCloudCollections,
   COLLECTIONS,
@@ -112,12 +132,13 @@ import {
   resolveSafeCoverUrl,
   resolveSafePortraitUrl,
 } from './utils/fallbackImages';
+import { DEFAULT_QUOTE_CARD_DESIGN } from './utils/quoteCardPresets';
 
-const DEFAULT_CREATOR_EMAIL = 'evelincazanda@gmail.com';
+const DEFAULT_CREATOR_EMAIL = 'noctabooks160@gmail.com';
 const PRIMARY_CREATOR_EMAILS = new Set([
   DEFAULT_CREATOR_EMAIL,
+  'evelincazanda@gmail.com',
   'milagrosmarques6@gmail.com',
-  'noctabooks160@gmail.com',
 ]);
 const SESSION_EMAIL_KEY = 'noctabooks_session_email_v3';
 const MY_REACTIONS_STORAGE_KEY = 'noctabooks_my_chapter_reactions_v1';
@@ -204,6 +225,9 @@ export default function App() {
     INITIAL_CHAPTER_REACTIONS,
   );
   const [readingLists, setReadingLists] = useState<ReadingList[]>(INITIAL_READING_LISTS);
+  const [followingFounderIds, setFollowingFounderIds] = useState<string[]>([]);
+  const [savedQuoteCards, setSavedQuoteCards] = useState<SavedQuoteCard[]>([]);
+  const [helpMessages, setHelpMessages] = useState<HelpInboxMessage[]>([]);
 
   // Active overlays
   const [readerTarget, setReaderTarget] = useState<{ novel: Novel; chapterIdx: number } | null>(null);
@@ -211,9 +235,19 @@ export default function App() {
   const [reviewsTargetNovel, setReviewsTargetNovel] = useState<Novel | null>(null);
   const [sharedListTarget, setSharedListTarget] = useState<ReadingList | null>(null);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [activeVisualAlert, setActiveVisualAlert] = useState<InAppVisualAlertPayload | null>(null);
   const [showCreatorPanel, setShowCreatorPanel] = useState(false);
+  const [creatorPanelInitialTab, setCreatorPanelInitialTab] = useState<'usuarias' | 'avisos'>('usuarias');
+  const [showHelpCenter, setShowHelpCenter] = useState(false);
+  const [gmailSession, setGmailSession] = useState<GmailSessionState>({
+    connected: false,
+    email: null,
+  });
+  const [gmailBusy, setGmailBusy] = useState(false);
+  const [gmailStatusMsg, setGmailStatusMsg] = useState<string | null>(null);
+  const gmailRelayApprovedRef = React.useRef(false);
   const [reportTarget, setReportTarget] = useState<{
-    type: 'chapter' | 'profile';
+    type: 'chapter' | 'profile' | 'comment';
     id: string;
     title: string;
   } | null>(null);
@@ -222,9 +256,41 @@ export default function App() {
   const platformLoadedRef = React.useRef(false);
   const launchCleanedRef = React.useRef(false);
   const seededInitialNovelsRef = React.useRef(false);
+  const seededPublicDomainRef = React.useRef(false);
   const isRemoteWorkspaceUpdateRef = React.useRef(false);
   const workspaceLoadedForEmailRef = React.useRef<string | null>(null);
   const initialListSlugCheckedRef = React.useRef(false);
+
+  useEffect(() => {
+    return initGmailAuthListener((nextState) => {
+      setGmailSession(nextState);
+      if (!nextState.connected) {
+        gmailRelayApprovedRef.current = false;
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    let dismissTimer: number | null = null;
+    const onVisualAlert = (evt: Event) => {
+      const custom = evt as CustomEvent<InAppVisualAlertPayload>;
+      if (!custom.detail) return;
+      setActiveVisualAlert(custom.detail);
+      if (dismissTimer) {
+        window.clearTimeout(dismissTimer);
+      }
+      dismissTimer = window.setTimeout(() => {
+        setActiveVisualAlert(null);
+      }, 5500);
+    };
+    window.addEventListener(IN_APP_VISUAL_ALERT_EVENT, onVisualAlert);
+    return () => {
+      window.removeEventListener(IN_APP_VISUAL_ALERT_EVENT, onVisualAlert);
+      if (dismissTimer) {
+        window.clearTimeout(dismissTimer);
+      }
+    };
+  }, []);
 
   // Boot Firestore connection test + offline-only device state (downloaded books + URL query flags)
   useEffect(() => {
@@ -294,6 +360,7 @@ export default function App() {
       (items, empty) => {
         if (empty && !launchCleanedRef.current && !seededInitialNovelsRef.current) {
           seededInitialNovelsRef.current = true;
+          seededPublicDomainRef.current = true;
           INITIAL_NOVELS.forEach((n) => {
             saveDocToFirestore(COLLECTIONS.NOVELS, n.id, n as unknown as Record<string, unknown>).catch(
               () => {},
@@ -302,20 +369,79 @@ export default function App() {
           setNovels(INITIAL_NOVELS);
           return;
         }
-        const normalized = items
-          .map((n) => ({
-            ...n,
-            coverUrl: resolveSafeCoverUrl(n.coverUrl, n.title, n.authorName, n.category),
-            characters: (n.characters ?? []).map((ch) => ({
-              ...ch,
-              portraitUrl: resolveSafePortraitUrl(ch.portraitUrl, ch.attributes, 'frontal'),
-              profilePortraitUrl: ch.profilePortraitUrl
-                ? resolveSafePortraitUrl(ch.profilePortraitUrl, ch.attributes, 'perfil')
-                : ch.profilePortraitUrl,
-            })),
-            relations: n.relations ?? [],
-            chapters: n.chapters ?? [],
-          }))
+
+        const syncOrUpgradeNovel = (novelId: string) => {
+          const localNovel = INITIAL_NOVELS.find((n) => n.id === novelId);
+          if (!localNovel) return;
+          const idx = items.findIndex((i) => i.id === novelId);
+          if (idx === -1) {
+            saveDocToFirestore(COLLECTIONS.NOVELS, localNovel.id, localNovel as unknown as Record<string, unknown>).catch(() => {});
+            items.push(localNovel);
+          } else if ((items[idx].chapters?.length ?? 0) !== (localNovel.chapters?.length ?? 0)) {
+            saveDocToFirestore(COLLECTIONS.NOVELS, localNovel.id, localNovel as unknown as Record<string, unknown>).catch(() => {});
+            items[idx] = localNovel;
+          }
+        };
+
+        syncOrUpgradeNovel('novel_orgullo_prejuicio');
+        syncOrUpgradeNovel('novel_carmilla_pdf');
+        syncOrUpgradeNovel('novel_dracula_pdf');
+        syncOrUpgradeNovel('novel_cumbres_pdf');
+        syncOrUpgradeNovel('novel_frankenstein_pdf');
+        syncOrUpgradeNovel('novel_principito_pdf');
+
+
+
+        const classicIds = new Set([
+          'classic_cumbres_borrascosas',
+          'classic_carmilla',
+          'classic_dracula',
+          'classic_frankenstein',
+          'classic_dorian_gray',
+        ]);
+
+        const filteredItems = items.filter((item) => {
+          if (classicIds.has(item.id)) {
+            deleteDocFromFirestore(COLLECTIONS.NOVELS, item.id).catch(() => {});
+            return false;
+          }
+          return true;
+        });
+
+        let mergedItems = [...filteredItems];
+
+        INITIAL_NOVELS.forEach((local) => {
+          if (!mergedItems.some((m) => m.id === local.id)) {
+            mergedItems.push(local);
+          }
+        });
+
+        const normalized = mergedItems
+          .map((n) => {
+            const local = INITIAL_NOVELS.find((l) => l.id === n.id);
+            const useLocalChapters = Boolean(
+              local &&
+              (local.chapters?.length ?? 0) > 0 &&
+              ((n.chapters?.length ?? 0) === 0 ||
+               (n.chapters?.[0]?.paragraphs?.length ?? 0) === 0 ||
+               (local.chapters?.length ?? 0) >= (n.chapters?.length ?? 0))
+            );
+            const chapters = useLocalChapters && local ? local.chapters : (n.chapters ?? []);
+
+            return {
+              ...n,
+              coverUrl: resolveSafeCoverUrl(n.coverUrl, n.title, n.authorName, n.category),
+              characters: (n.characters ?? []).map((ch) => ({
+                ...ch,
+                portraitUrl: resolveSafePortraitUrl(ch.portraitUrl, ch.attributes, 'frontal'),
+                profilePortraitUrl: ch.profilePortraitUrl
+                  ? resolveSafePortraitUrl(ch.profilePortraitUrl, ch.attributes, 'perfil')
+                  : ch.profilePortraitUrl,
+              })),
+              relations: n.relations ?? [],
+              chapters,
+            };
+          })
           .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
 
         setNovels(normalized);
@@ -486,6 +612,16 @@ export default function App() {
       onPermErr,
     );
 
+    const unsubHelpMessages = subscribeToCollection<HelpInboxMessage>(
+      COLLECTIONS.HELP_MESSAGES,
+      (items) => {
+        setHelpMessages(
+          [...items].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+        );
+      },
+      onPermErr,
+    );
+
     return () => {
       unsubPlatform();
       unsubNovels();
@@ -501,6 +637,7 @@ export default function App() {
       unsubSchedules();
       unsubReactions();
       unsubCreatorNotifs();
+      unsubHelpMessages();
     };
   }, [creatorEmail]);
 
@@ -510,11 +647,29 @@ export default function App() {
     if (!sessionEmail) {
       setIsAuthenticated(false);
       setUser(GUEST_USER);
+      setFollowingFounderIds([]);
+      setSavedQuoteCards([]);
       workspaceLoadedForEmailRef.current = null;
       return;
     }
 
     const cleanEmail = sessionEmail.trim().toLowerCase();
+    try {
+      const rawFollowing = window.localStorage.getItem(`siguiendo_${cleanEmail}`);
+      if (rawFollowing) {
+        const parsed = JSON.parse(rawFollowing);
+        if (Array.isArray(parsed)) {
+          setFollowingFounderIds(parsed);
+        } else {
+          setFollowingFounderIds([]);
+        }
+      } else {
+        setFollowingFounderIds([]);
+      }
+    } catch {
+      setFollowingFounderIds([]);
+    }
+
     const userDocId = emailToDocId(cleanEmail);
 
     const unsubUser = subscribeToDocument<UserAccount>(
@@ -561,6 +716,21 @@ export default function App() {
         };
         setUser(syncedUser);
         setIsAuthenticated(true);
+        try {
+          const emailKey = `siguiendo_${cleanEmail}`;
+          const idKey = `siguiendo_${syncedUser.id}`;
+          if (!window.localStorage.getItem(emailKey)) {
+            const rawById = window.localStorage.getItem(idKey);
+            if (rawById) {
+              const parsedById = JSON.parse(rawById);
+              if (Array.isArray(parsedById)) {
+                setFollowingFounderIds(parsedById);
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
       },
     );
 
@@ -584,20 +754,71 @@ export default function App() {
         if (!ws) return;
         isRemoteWorkspaceUpdateRef.current = true;
         if (Array.isArray(ws.library)) {
+          const todayIso = new Date().toISOString().slice(0, 10);
           setLibrary(
-            ws.library.map((l) =>
-              l.coverUrl && isPollinationsOrBrokenUrl(l.coverUrl)
-                ? { ...l, coverUrl: getUnsplashBookCoverUrl(l.title) }
-                : l,
-            ),
+            ws.library
+              .filter((l): l is LibraryEntry => Boolean(l && typeof l === 'object'))
+              .map((l, idx) => ({
+                ...l,
+                id: typeof l.id === 'string' && l.id ? l.id : `lib_${idx}`,
+                title: typeof l.title === 'string' && l.title ? l.title : 'Obra sin título',
+                author: typeof l.author === 'string' && l.author ? l.author : 'Autor/a',
+                authorColor:
+                  typeof l.authorColor === 'string' && l.authorColor.startsWith('#')
+                    ? l.authorColor
+                    : '#D4AF37',
+                rating: Number.isFinite(Number(l.rating)) ? Number(l.rating) : 4.5,
+                exactDate:
+                  typeof l.exactDate === 'string' && l.exactDate ? l.exactDate : todayIso,
+                seriesLabel:
+                  typeof l.seriesLabel === 'string' && l.seriesLabel
+                    ? l.seriesLabel
+                    : 'Autoconclusivo',
+                personalNotes: typeof l.personalNotes === 'string' ? l.personalNotes : '',
+                coverUrl:
+                  l.coverUrl && isPollinationsOrBrokenUrl(l.coverUrl)
+                    ? getUnsplashBookCoverUrl(l.title || 'Libro')
+                    : l.coverUrl,
+              })),
           );
         }
-        if (ws.readingStreak) setReadingStreak(ws.readingStreak);
-        if (ws.bookmarks) setBookmarks(ws.bookmarks);
-        if (ws.privateNotes) setPrivateNotes(ws.privateNotes);
+        if (ws.readingStreak && typeof ws.readingStreak === 'object') {
+          setReadingStreak({
+            ...INITIAL_READING_STREAK,
+            ...ws.readingStreak,
+            unlockedBadges: Array.isArray(ws.readingStreak.unlockedBadges)
+              ? ws.readingStreak.unlockedBadges
+              : [],
+            dailyMinutes: ws.readingStreak.dailyMinutes ?? {},
+            monthlyMinutes: ws.readingStreak.monthlyMinutes ?? {},
+          });
+        }
+        if (ws.bookmarks && typeof ws.bookmarks === 'object') setBookmarks(ws.bookmarks);
+        if (ws.privateNotes && typeof ws.privateNotes === 'object') setPrivateNotes(ws.privateNotes);
         if (Array.isArray(ws.highlights)) setHighlights(ws.highlights);
-        if (ws.readingProgress) setReadingProgress(ws.readingProgress);
-        if (ws.writingProject) setWritingProject(ws.writingProject);
+        if (ws.readingProgress && typeof ws.readingProgress === 'object') {
+          setReadingProgress(ws.readingProgress);
+        }
+        if (ws.writingProject && typeof ws.writingProject === 'object') {
+          setWritingProject(ws.writingProject);
+        }
+        if (Array.isArray(ws.followingFounderIds)) {
+          setFollowingFounderIds(ws.followingFounderIds);
+        }
+        if (Array.isArray(ws.savedCards)) {
+          setSavedQuoteCards(
+            ws.savedCards
+              .filter((c): c is SavedQuoteCard => Boolean(c && typeof c === 'object'))
+              .map((c, idx) => ({
+                ...c,
+                id: typeof c.id === 'string' && c.id ? c.id : `qcard_${idx}`,
+                design: {
+                  ...DEFAULT_QUOTE_CARD_DESIGN,
+                  ...(c.design && typeof c.design === 'object' ? c.design : {}),
+                },
+              })),
+          );
+        }
         setTimeout(() => {
           isRemoteWorkspaceUpdateRef.current = false;
         }, 50);
@@ -712,6 +933,8 @@ export default function App() {
         highlights,
         readingProgress,
         writingProject,
+        followingFounderIds,
+        savedCards: savedQuoteCards,
       }).catch(() => {});
     }, 350);
 
@@ -727,6 +950,8 @@ export default function App() {
     highlights,
     readingProgress,
     writingProject,
+    followingFounderIds,
+    savedQuoteCards,
   ]);
 
   const isPrimaryCreator =
@@ -751,6 +976,8 @@ export default function App() {
     setHighlights([]);
     setReadingProgress({});
     setWritingProject(INITIAL_WRITING_PROJECT);
+    setFollowingFounderIds([]);
+    setSavedQuoteCards([]);
     setReaderTarget(null);
     setStudioNovelId(null);
     setShowCreatorPanel(false);
@@ -781,9 +1008,71 @@ export default function App() {
     [user, usersDirectory],
   );
 
+  const getNotificationCategoryLabel = (type: AppNotification['type']): string => {
+    switch (type) {
+      case 'report':
+        return 'Denuncia / Moderación';
+      case 'help_inbox':
+        return 'Pedidos y Propuestas';
+      case 'founder_app':
+        return 'Postulación Fundador/a';
+      case 'new_user':
+        return 'Nuevo Registro +18';
+      case 'chapter':
+        return 'Nuevo Capítulo';
+      case 'reply':
+        return 'Comentario / Reseña';
+      case 'follower':
+        return 'Nuevo Seguidor';
+      default:
+        return 'Aviso de Noctabooks';
+    }
+  };
+
+  const forwardNotificationToCreatorGmail = useCallback(
+    async (
+      entry: AppNotification,
+      meta?: { senderName?: string; replyToEmail?: string },
+    ) => {
+      const targetEmail = (gmailSession.email || creatorEmail || DEFAULT_CREATOR_EMAIL)
+        .trim()
+        .toLowerCase();
+      if (!targetEmail || !targetEmail.includes('@')) return false;
+      const res = await sendCreatorNotificationViaFormSubmit({
+        toEmail: targetEmail,
+        title: entry.title,
+        detail: entry.detail,
+        categoryLabel: getNotificationCategoryLabel(entry.type),
+        timeLabel: entry.timeAgo || new Date().toLocaleString('es-AR'),
+        senderName: meta?.senderName || 'Noctabooks Plataforma',
+        replyToEmail: meta?.replyToEmail || targetEmail,
+      });
+      if (res.ok) {
+        setCreatorNotifications((prev) =>
+          prev.map((item) =>
+            item.id === entry.id ? { ...item, gmailForwarded: true } : item,
+          ),
+        );
+        updateDocInFirestore(COLLECTIONS.CREATOR_NOTIFICATIONS, entry.id, {
+          gmailForwarded: true,
+        }).catch(() => {});
+        return true;
+      }
+      if (res.needsActivation && res.error) {
+        setGmailStatusMsg(res.error);
+      }
+      return false;
+    },
+    [creatorEmail, gmailSession.email],
+  );
+
   // Handlers
   const enqueueNotificationForEmail = useCallback(
-    (targetEmail: string, n: Omit<AppNotification, 'id' | 'timeAgo' | 'read'>) => {
+    (
+      targetEmail: string,
+      n: Omit<AppNotification, 'id' | 'timeAgo' | 'read'>,
+      options?: { fromCreatorAlert?: boolean },
+    ) => {
       const key = targetEmail.trim().toLowerCase();
       if (!key) return;
       if (!isNotificationAllowed(key, n.type)) return;
@@ -792,6 +1081,7 @@ export default function App() {
         id: `not_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         timeAgo: 'Ahora',
         read: false,
+        createdAtMs: Date.now(),
       };
       setUserNotificationsMap((prev) => {
         const nextList = [entry, ...(prev[key] ?? [])];
@@ -801,8 +1091,22 @@ export default function App() {
           [key]: nextList,
         };
       });
+      if (
+        getInAppAlertsEnabled() &&
+        key === (user.email || '').trim().toLowerCase()
+      ) {
+        triggerInAppVisualAlert({
+          title: entry.title,
+          detail: entry.detail,
+          type: entry.type,
+          playSound: true,
+        });
+      }
+      if (!options?.fromCreatorAlert && isCreatorEmailMatch(key, creatorEmail)) {
+        forwardNotificationToCreatorGmail(entry).catch(() => {});
+      }
     },
-    [isNotificationAllowed],
+    [creatorEmail, forwardNotificationToCreatorGmail, isNotificationAllowed, user.email],
   );
 
   const pushNotification = (n: Omit<AppNotification, 'id' | 'timeAgo' | 'read'>) => {
@@ -812,13 +1116,15 @@ export default function App() {
 
   const pushCreatorAlert = (
     n: Omit<AppNotification, 'id' | 'timeAgo' | 'read'>,
-    options?: { skipCreatorBell?: boolean },
+    options?: { skipCreatorBell?: boolean; senderName?: string; replyToEmail?: string },
   ) => {
     const entry: AppNotification = {
       ...n,
       id: `cr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       timeAgo: 'Ahora',
       read: false,
+      gmailForwarded: false,
+      createdAtMs: Date.now(),
     };
     setCreatorNotifications((prev) => [entry, ...prev]);
     saveDocToFirestore(
@@ -827,8 +1133,12 @@ export default function App() {
       entry as unknown as Record<string, unknown>,
     ).catch(() => {});
     if (!options?.skipCreatorBell) {
-      enqueueNotificationForEmail(creatorEmail, n);
+      enqueueNotificationForEmail(creatorEmail, n, { fromCreatorAlert: true });
     }
+    forwardNotificationToCreatorGmail(entry, {
+      senderName: options?.senderName || (isAuthenticated ? user.name : undefined),
+      replyToEmail: options?.replyToEmail || (isAuthenticated ? user.email : undefined),
+    }).catch(() => {});
     dispatchWebPushAlert({
       title: n.title,
       body: n.detail,
@@ -838,6 +1148,105 @@ export default function App() {
       critical: n.type === 'report' || n.type === 'founder_app',
       notificationId: entry.id,
     });
+  };
+
+  const handleConnectCreatorGmail = async () => {
+    setGmailBusy(true);
+    setGmailStatusMsg(null);
+    try {
+      const hint = user.email && isCreatorEmailMatch(user.email, creatorEmail) ? user.email : creatorEmail;
+      const connected = await connectCreatorGmail(hint);
+      gmailRelayApprovedRef.current = true;
+      setGmailSession({ connected: true, email: connected.email });
+      setGmailStatusMsg(
+        `Gmail conectado (${connected.email}). A partir de ahora todas las notificaciones se envían automáticamente vía FormSubmit.`,
+      );
+    } catch (err) {
+      setGmailStatusMsg(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo completar la conexión con Google Gmail.',
+      );
+    } finally {
+      setGmailBusy(false);
+    }
+  };
+
+  const handleDisconnectCreatorGmail = async () => {
+    setGmailBusy(true);
+    gmailRelayApprovedRef.current = false;
+    await disconnectCreatorGmail();
+    setGmailSession({ connected: false, email: null });
+    setGmailStatusMsg('Sesión de cuenta secundaria cerrada. FormSubmit sigue activo para tu Gmail de Creadora.');
+    setGmailBusy(false);
+  };
+
+  const handleSendPendingNotificationsToGmail = async () => {
+    const pending = creatorNotifications.filter((n) => !n.gmailForwarded);
+    if (pending.length === 0) {
+      setGmailStatusMsg('No tenés notificaciones pendientes por enviar a Gmail.');
+      return;
+    }
+    setGmailBusy(true);
+    setGmailStatusMsg(null);
+    let sent = 0;
+    let activationMsg: string | null = null;
+    for (const item of pending.slice(0, 25)) {
+      const targetEmail = (gmailSession.email || creatorEmail || DEFAULT_CREATOR_EMAIL)
+        .trim()
+        .toLowerCase();
+      const res = await sendCreatorNotificationViaFormSubmit({
+        toEmail: targetEmail,
+        title: item.title,
+        detail: item.detail,
+        categoryLabel: getNotificationCategoryLabel(item.type),
+        timeLabel: item.timeAgo || new Date().toLocaleString('es-AR'),
+      });
+      if (res.ok) {
+        sent++;
+        setCreatorNotifications((prev) =>
+          prev.map((n) => (n.id === item.id ? { ...n, gmailForwarded: true } : n)),
+        );
+        updateDocInFirestore(COLLECTIONS.CREATOR_NOTIFICATIONS, item.id, {
+          gmailForwarded: true,
+        }).catch(() => {});
+      } else if (res.needsActivation && res.error) {
+        activationMsg = res.error;
+        break;
+      }
+    }
+    setGmailBusy(false);
+    setGmailStatusMsg(
+      activationMsg
+        ? activationMsg
+        : sent > 0
+          ? `Se enviaron ${sent} notificación(es) pendiente(s) a ${gmailSession.email || creatorEmail} vía FormSubmit.`
+          : 'No se pudieron enviar las notificaciones pendientes. Intentá nuevamente en unos segundos.',
+    );
+  };
+
+  const handleSendTestNotificationToGmail = async () => {
+    setGmailBusy(true);
+    setGmailStatusMsg(null);
+    const targetEmail = (gmailSession.email || creatorEmail || DEFAULT_CREATOR_EMAIL)
+      .trim()
+      .toLowerCase();
+    const res = await sendCreatorNotificationViaFormSubmit({
+      toEmail: targetEmail,
+      title: 'Prueba de notificaciones de Noctabooks (FormSubmit)',
+      detail:
+        'Tu Gmail de Creadora está configurado sin claves ni SMTP. Cada nuevo registro, novela o capítulo, denuncia y mensaje de Pedidos y Propuestas llegará automáticamente a esta casilla.',
+      categoryLabel: 'Verificación de Gmail',
+      timeLabel: new Date().toLocaleString('es-AR'),
+      senderName: 'Noctabooks Creadora',
+      replyToEmail: targetEmail,
+    });
+    setGmailBusy(false);
+    if (res.ok) {
+      setGmailStatusMsg(`Correo de prueba enviado a ${targetEmail} vía FormSubmit ✓`);
+    } else {
+      setGmailStatusMsg(res.error || 'No se pudo enviar el correo de prueba.');
+    }
   };
 
   const persistReadingState = useCallback(
@@ -1550,7 +1959,7 @@ export default function App() {
         title: 'Nueva obra o capítulo publicado',
         detail: `${user.name}${extras?.coAuthorName ? ` & ${extras.coAuthorName}` : ''} publicó "${chapterTitle}" en "${novelTitle}" (${category}).`,
       },
-      { skipCreatorBell: isPrimaryCreator },
+      { senderName: user.name, replyToEmail: user.email },
     );
   };
 
@@ -1570,7 +1979,7 @@ export default function App() {
   };
 
   const handleReportSubmitted = (
-    targetType: 'chapter' | 'profile',
+    targetType: 'chapter' | 'profile' | 'comment',
     targetId: string,
     title: string,
     reason: string,
@@ -1594,10 +2003,11 @@ export default function App() {
 
     const lowerReason = reason.toLowerCase();
     const isCopyrightInfringement =
-      lowerReason.includes('copyright') ||
-      lowerReason.includes('pirateada') ||
-      lowerReason.includes('plagio') ||
-      lowerReason.includes('copiada');
+      targetType !== 'comment' &&
+      (lowerReason.includes('copyright') ||
+        lowerReason.includes('pirateada') ||
+        lowerReason.includes('plagio') ||
+        lowerReason.includes('copiada'));
 
     if (isCopyrightInfringement) {
       setNovels((prev) =>
@@ -1636,6 +2046,17 @@ export default function App() {
           targetAuthorEmail = matchedAuthor.email.toLowerCase();
         }
       }
+    } else if (targetType === 'comment') {
+      const commentAuthorMatch = title.match(/^Comentario de\s+([^:]+):/i);
+      const commentAuthorName = commentAuthorMatch ? commentAuthorMatch[1].trim().toLowerCase() : '';
+      if (commentAuthorName) {
+        const matchedCommentUser = usersDirectory.find(
+          (u) => u.name.toLowerCase() === commentAuthorName,
+        );
+        if (matchedCommentUser?.email) {
+          targetAuthorEmail = matchedCommentUser.email.toLowerCase();
+        }
+      }
     } else {
       const cleanProfileName = title.replace(/^Perfil de\s+/i, '').trim().toLowerCase();
       const matchedProfileUser = usersDirectory.find(
@@ -1649,7 +2070,9 @@ export default function App() {
     if (targetAuthorEmail) {
       const notifTitle = isCopyrightInfringement
         ? 'Denuncia de copyright recibida'
-        : 'Denuncia recibida sobre tu contenido';
+        : targetType === 'comment'
+          ? 'Denuncia recibida sobre un comentario'
+          : 'Denuncia recibida sobre tu contenido';
       const notifDetail = `Se registró una denuncia sobre "${title}": ${reason}`;
       enqueueNotificationForEmail(targetAuthorEmail, {
         type: 'report',
@@ -1666,16 +2089,17 @@ export default function App() {
       });
     }
 
-    const skipCreatorBell = targetAuthorEmail === creatorEmail.toLowerCase();
     pushCreatorAlert(
       {
         type: 'report',
         title: isCopyrightInfringement
           ? 'Denuncia de copyright · Obra ocultada preventivamente'
-          : 'Nueva denuncia recibida',
+          : targetType === 'comment'
+            ? 'Nueva denuncia de comentario'
+            : 'Nueva denuncia recibida',
         detail: `Reporte sobre "${title}" por ${user.name}: ${reason}`,
       },
-      { skipCreatorBell },
+      { senderName: user.name, replyToEmail: user.email },
     );
 
     if (
@@ -1687,6 +2111,101 @@ export default function App() {
         type: 'report',
         title: 'Obra ocultada preventivamente por copyright',
         detail: `"${title}" quedó oculta del catálogo público hasta que el/la Creador/a revise la denuncia.`,
+      });
+    }
+  };
+
+  const handleReportComment = (commentId: string, authorName: string, excerpt: string) => {
+    if (!isAuthenticated) {
+      setShowAuthModal(true);
+      return;
+    }
+    const cleanExcerpt = excerpt.trim().slice(0, 80);
+    setReportTarget({
+      type: 'comment',
+      id: commentId,
+      title: `Comentario de ${authorName}: "${cleanExcerpt}${excerpt.trim().length > 80 ? '...' : ''}"`,
+    });
+  };
+
+  const handleSendHelpMessage = async (payload: {
+    category: HelpInboxCategory;
+    subject: string;
+    message: string;
+  }) => {
+    if (!isAuthenticated || !user.email) {
+      setShowAuthModal(true);
+      return;
+    }
+    const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const newMsg: HelpInboxMessage = {
+      id: `help_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderName: user.name,
+      senderEmail: user.email.trim().toLowerCase(),
+      category: payload.category,
+      subject: payload.subject,
+      message: payload.message,
+      createdAt: nowLabel,
+      createdAtMs: Date.now(),
+      status: 'Pendiente',
+    };
+    setHelpMessages((prev) => [newMsg, ...prev]);
+    await saveDocToFirestore(
+      COLLECTIONS.HELP_MESSAGES,
+      newMsg.id,
+      newMsg as unknown as Record<string, unknown>,
+    ).catch(() => {});
+
+    const catTag =
+      payload.category === 'funcion'
+        ? 'Pedido de función'
+        : payload.category === 'error'
+          ? 'Reporte de error'
+          : payload.category === 'colaboracion'
+            ? 'Propuesta'
+            : 'Mensaje directo';
+
+    pushCreatorAlert(
+      {
+        type: 'help_inbox',
+        title: `Pedidos y Propuestas (${catTag}): ${payload.subject}`,
+        detail: `De ${user.name} (${user.email}): "${payload.message}"`,
+      },
+      { senderName: user.name, replyToEmail: user.email },
+    );
+  };
+
+  const handleReplyHelpMessage = (msgId: string, replyText: string) => {
+    const target = helpMessages.find((m) => m.id === msgId);
+    if (!target) return;
+    const repliedAt = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    setHelpMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? { ...m, status: 'Respondido', creatorReply: replyText, repliedAt }
+          : m,
+      ),
+    );
+    updateDocInFirestore(COLLECTIONS.HELP_MESSAGES, msgId, {
+      status: 'Respondido',
+      creatorReply: replyText,
+      repliedAt,
+    }).catch(() => {});
+
+    if (target.senderEmail) {
+      const replyTitle = `Respuesta de la Creadora: ${target.subject}`;
+      enqueueNotificationForEmail(target.senderEmail, {
+        type: 'help_inbox',
+        title: replyTitle,
+        detail: replyText,
+      });
+      dispatchWebPushAlert({
+        title: replyTitle,
+        body: replyText,
+        targetAudience: 'user',
+        targetEmail: target.senderEmail,
+        type: 'help_inbox',
+        critical: false,
       });
     }
   };
@@ -1753,7 +2272,7 @@ export default function App() {
         name: user.name,
         specialty: 'Autor/a Fundador/a Noctabooks',
         bio: user.bio || 'Escritor/a verificado/a con insignia dorada de Noctabooks.',
-        followers: 1,
+        followers: 0,
         novelsCount: novels.filter((n) => n.authorName === user.name).length,
         isFollowing: false,
       };
@@ -1973,6 +2492,16 @@ export default function App() {
             )?.email ?? null
           );
         }
+        if (target.targetType === 'comment') {
+          const commentAuthorMatch = target.targetTitle.match(/^Comentario de\s+([^:]+):/i);
+          const commentAuthorName = commentAuthorMatch
+            ? commentAuthorMatch[1].trim().toLowerCase()
+            : '';
+          if (!commentAuthorName) return null;
+          return (
+            usersDirectory.find((u) => u.name.toLowerCase() === commentAuthorName)?.email ?? null
+          );
+        }
         const cleanName = target.targetTitle.replace(/^Perfil de\s+/i, '').trim().toLowerCase();
         return (
           usersDirectory.find(
@@ -2070,6 +2599,11 @@ export default function App() {
         const ownerNovel = novels.find((n) => n.chapters.some((c) => c.id === target.targetId));
         if (ownerNovel) {
           matchedAuthorName = ownerNovel.authorName.toLowerCase();
+        }
+      } else if (target.targetType === 'comment') {
+        const commentAuthorMatch = target.targetTitle.match(/^Comentario de\s+([^:]+):/i);
+        if (commentAuthorMatch) {
+          matchedAuthorName = commentAuthorMatch[1].trim().toLowerCase();
         }
       }
 
@@ -2190,6 +2724,7 @@ export default function App() {
     setChapterReactions({});
     setFounderCodes([]);
     setCreatorNotifications([]);
+    setHelpMessages([]);
     setUserNotificationsMap({});
     setReadingStreak(INITIAL_READING_STREAK);
     setWritingProject(INITIAL_WRITING_PROJECT);
@@ -2242,6 +2777,7 @@ export default function App() {
       COLLECTIONS.USER_NOTIFICATIONS,
       COLLECTIONS.USER_WORKSPACES,
       COLLECTIONS.READING_STATES,
+      COLLECTIONS.HELP_MESSAGES,
       COLLECTIONS.USERS,
     ])
       .then(() =>
@@ -2338,10 +2874,18 @@ export default function App() {
           onAddHighlight={handleAddHighlight}
           onAddComment={handleAddComment}
           onVotePoll={handleVotePoll}
+          onSaveQuoteCard={(card) => {
+            setSavedQuoteCards((prev) => {
+              const exists = prev.some((c) => c.id === card.id);
+              return exists ? prev.map((c) => (c.id === card.id ? card : c)) : [card, ...prev];
+            });
+          }}
           onOpenCharacterStudio={(nId) => setStudioNovelId(nId)}
           onReportChapter={(cId, cTitle) =>
             setReportTarget({ type: 'chapter', id: cId, title: cTitle })
           }
+          onReportComment={handleReportComment}
+          onAccountSuspended={handleAccountSuspended}
         />
 
         {studioNovel && (
@@ -2362,6 +2906,8 @@ export default function App() {
             readerName={user.name}
             onClose={() => setReviewsTargetNovel(null)}
             onAddReview={handleAddReview}
+            onReportComment={handleReportComment}
+            onAccountSuspended={handleAccountSuspended}
           />
         )}
 
@@ -2418,10 +2964,24 @@ export default function App() {
           <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
             <PWAInstallButton />
 
+            <button
+              type="button"
+              onClick={() => setShowHelpCenter(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-[#3B161E] bg-[#140F11] px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-medium text-[#E3D8CA] hover:border-[#D4AF37] hover:text-[#D4AF37] whitespace-nowrap min-h-[38px]"
+              title="Centro de Ayuda, Normas, Pedidos y Propuestas"
+            >
+              <LifeBuoy className="w-4 h-4 text-[#D4AF37] shrink-0" />
+              <span className="hidden md:inline">Centro de Ayuda</span>
+              <span className="md:hidden">Ayuda</span>
+            </button>
+
             {canAccessCreatorPanel && (
               <button
                 type="button"
-                onClick={() => setShowCreatorPanel(true)}
+                onClick={() => {
+                  setCreatorPanelInitialTab('usuarias');
+                  setShowCreatorPanel(true);
+                }}
                 className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37] bg-[#5C1624] px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-[#D4AF37] hover:bg-[#701B2D] whitespace-nowrap min-h-[38px] shadow-[0_0_12px_rgba(212,175,55,0.2)]"
                 title="Abrir Panel Exclusivo de Creador/a para editar la app"
               >
@@ -2481,7 +3041,10 @@ export default function App() {
             novels={novels}
             searchQuery={exploreSearchQuery}
             onSearchChange={setExploreSearchQuery}
-            founders={founders}
+            founders={founders.map((f) => ({
+              ...f,
+              isFollowing: followingFounderIds.includes(f.id),
+            }))}
             awards={awards}
             downloadedNovelIds={downloadedNovelIds}
             reviews={reviews}
@@ -2521,13 +3084,32 @@ export default function App() {
                 setShowAuthModal(true);
                 return;
               }
+              const isCurrentlyFollowing = followingFounderIds.includes(fId);
+              const nextFollowing = isCurrentlyFollowing
+                ? followingFounderIds.filter((id) => id !== fId)
+                : [...followingFounderIds, fId];
+              setFollowingFounderIds(nextFollowing);
+              if (user.email) {
+                try {
+                  window.localStorage.setItem(
+                    `siguiendo_${user.email.trim().toLowerCase()}`,
+                    JSON.stringify(nextFollowing),
+                  );
+                  if (user.id) {
+                    window.localStorage.setItem(
+                      `siguiendo_${user.id}`,
+                      JSON.stringify(nextFollowing),
+                    );
+                  }
+                } catch {}
+              }
               setFounders((prev) =>
                 prev.map((f) => {
                   if (f.id !== fId) return f;
+                  const nextFollowers = Math.max(0, f.followers + (isCurrentlyFollowing ? -1 : 1));
                   const updatedFounder: FounderAuthor = {
                     ...f,
-                    isFollowing: !f.isFollowing,
-                    followers: f.isFollowing ? f.followers - 1 : f.followers + 1,
+                    followers: nextFollowers,
                   };
                   saveDocToFirestore(
                     COLLECTIONS.FOUNDERS,
@@ -2622,6 +3204,7 @@ export default function App() {
             entries={library}
             novels={novels}
             readingLists={readingLists}
+            savedCards={savedQuoteCards}
             readingStreak={readingStreak}
             readingGoal={user.readingGoal}
             currentUserName={user.name}
@@ -2653,6 +3236,24 @@ export default function App() {
             }
             onOpenSharedList={(list) => setSharedListTarget(list)}
             onToggleLikeReadingList={handleToggleLikeReadingList}
+            onSaveQuoteCard={(card) => {
+              setSavedQuoteCards((prev) => {
+                const exists = prev.some((c) => c.id === card.id);
+                return exists ? prev.map((c) => (c.id === card.id ? card : c)) : [card, ...prev];
+              });
+            }}
+            onDuplicateQuoteCard={(card) => {
+              const duplicated: SavedQuoteCard = {
+                ...card,
+                id: `qcard_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              };
+              setSavedQuoteCards((prev) => [duplicated, ...prev]);
+            }}
+            onDeleteQuoteCard={(cardId) => {
+              setSavedQuoteCards((prev) => prev.filter((c) => c.id !== cardId));
+            }}
           />
         )}
 
@@ -2703,6 +3304,8 @@ export default function App() {
                 status: 'Finalizada',
               }).catch(() => {});
             }}
+            onReportComment={handleReportComment}
+            onAccountSuspended={handleAccountSuspended}
           />
         )}
 
@@ -2769,6 +3372,9 @@ export default function App() {
               );
             }}
             onOpenCreatorPanel={() => setShowCreatorPanel(true)}
+            onOpenHelpCenter={() => setShowHelpCenter(true)}
+            onReportComment={handleReportComment}
+            onAccountSuspended={handleAccountSuspended}
             onRedeemFounderCode={handleRedeemFounderCode}
             onLogout={handleLogout}
           />
@@ -2834,6 +3440,8 @@ export default function App() {
           readerName={user.name}
           onClose={() => setReviewsTargetNovel(null)}
           onAddReview={handleAddReview}
+          onReportComment={handleReportComment}
+          onAccountSuspended={handleAccountSuspended}
         />
       )}
 
@@ -2851,6 +3459,14 @@ export default function App() {
         open={showNotifications}
         notifications={notifications}
         userEmail={isAuthenticated ? user.email : undefined}
+        isCreator={isPrimaryCreator}
+        gmailConnected={true}
+        gmailEmail={gmailSession.email || creatorEmail}
+        onOpenCreatorGmailSettings={() => {
+          setShowNotifications(false);
+          setCreatorPanelInitialTab('avisos');
+          setShowCreatorPanel(true);
+        }}
         onClose={() => setShowNotifications(false)}
         onMarkAllRead={() => {
           if (!activeUserEmailKey) return;
@@ -2881,6 +3497,24 @@ export default function App() {
         />
       )}
 
+      <HelpCenterModal
+        open={showHelpCenter}
+        user={user}
+        isAuthenticated={isAuthenticated}
+        platformConfig={platformConfig}
+        userMessages={helpMessages.filter(
+          (m) =>
+            isAuthenticated &&
+            (m.senderEmail || '').toLowerCase() === user.email.trim().toLowerCase(),
+        )}
+        onClose={() => setShowHelpCenter(false)}
+        onRequireAuth={() => {
+          setShowHelpCenter(false);
+          setShowAuthModal(true);
+        }}
+        onSendHelpMessage={handleSendHelpMessage}
+      />
+
       {showCreatorPanel && canAccessCreatorPanel && (
         <CreatorPanelModal
           creatorEmail={creatorEmail}
@@ -2890,7 +3524,16 @@ export default function App() {
           reports={reports}
           founderCodes={founderCodes}
           creatorNotifications={creatorNotifications}
+          helpMessages={helpMessages}
           platformConfig={platformConfig}
+          initialTab={creatorPanelInitialTab}
+          gmailSession={gmailSession}
+          gmailBusy={gmailBusy}
+          gmailStatusMsg={gmailStatusMsg}
+          onConnectCreatorGmail={handleConnectCreatorGmail}
+          onDisconnectCreatorGmail={handleDisconnectCreatorGmail}
+          onSendPendingNotificationsToGmail={handleSendPendingNotificationsToGmail}
+          onSendTestNotificationToGmail={handleSendTestNotificationToGmail}
           onClose={() => setShowCreatorPanel(false)}
           onUpdateCreatorEmail={(email) => handleConfigureCreatorAccess(email)}
           onToggleUserPlus={(userId) => {
@@ -2932,7 +3575,7 @@ export default function App() {
                   name: target.name,
                   specialty: 'Escritor/a Fundador/a',
                   bio: target.bio,
-                  followers: 1,
+                  followers: 0,
                   novelsCount: novels.filter((n) => n.authorName === target.name).length,
                   isFollowing: false,
                 };
@@ -2974,6 +3617,7 @@ export default function App() {
             deleteDocFromFirestore(COLLECTIONS.NOVELS, novelId).catch(() => {});
           }}
           onReportQuickAction={handleReportQuickAction}
+          onReplyHelpMessage={handleReplyHelpMessage}
           onGenerateFounderCode={handleGenerateFounderCode}
           onUpdatePlatformConfig={handleUpdatePlatformConfig}
           onClearTestData={handleClearTestData}
@@ -2986,6 +3630,7 @@ export default function App() {
           suspendedInfo={suspendedInfo}
           platformConfig={platformConfig}
           creatorEmail={creatorEmail}
+          usersDirectory={usersDirectory}
           canDismiss={!suspendedInfo}
           onClose={() => setShowAuthModal(false)}
           onAuthenticated={(newUser, referralCodeUsed) => {
@@ -3010,6 +3655,14 @@ export default function App() {
               ? {
                   ...existingAccount,
                   name: newUser.name.trim() || existingAccount.name,
+                  legalFirstName: newUser.legalFirstName?.trim() || existingAccount.legalFirstName,
+                  legalLastName: newUser.legalLastName?.trim() || existingAccount.legalLastName,
+                  securityQuestion: newUser.securityQuestion || existingAccount.securityQuestion,
+                  securityAnswerHash:
+                    newUser.securityAnswerHash || existingAccount.securityAnswerHash,
+                  recoveryCodeHash: newUser.recoveryCodeHash || existingAccount.recoveryCodeHash,
+                  gmailVerified: newUser.gmailVerified ?? existingAccount.gmailVerified,
+                  passwordHash: newUser.passwordHash || existingAccount.passwordHash,
                   acceptedCopyrightDeclaration: true,
                   isCreator: isMatchingCreator,
                   isFounder: isMatchingCreator || existingAccount.isFounder,
@@ -3128,9 +3781,9 @@ export default function App() {
                 {
                   type: 'new_user',
                   title: 'Nuevo usuario/a registrado/a (+18)',
-                  detail: `${enrichedUser.name} aceptó las Leyes y Derechos de Autor de Noctabooks.${inviterProgressMsg ? ` ${inviterProgressMsg}` : ''}`,
+                  detail: `${enrichedUser.name} creó una cuenta nueva y aceptó las Leyes y Derechos de Autor de Noctabooks.${inviterProgressMsg ? ` ${inviterProgressMsg}` : ''}`,
                 },
-                { skipCreatorBell: isMatchingCreator },
+                { senderName: enrichedUser.name, replyToEmail: cleanNewEmail },
               );
             }
 
@@ -3153,6 +3806,45 @@ export default function App() {
             }
           }}
         />
+      )}
+
+      {activeVisualAlert && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 right-4 z-[80] w-[calc(100%-2rem)] max-w-sm rounded-2xl border border-[#D4AF37]/60 bg-[#170B10]/95 p-4 shadow-2xl backdrop-blur-md"
+        >
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#D4AF37]/50 bg-[#5C1624] text-[#D4AF37]">
+              <Volume2 className="w-4 h-4" />
+            </div>
+            <div
+              className="min-w-0 flex-1 cursor-pointer"
+              onClick={() => {
+                setActiveVisualAlert(null);
+                setShowNotifications(true);
+              }}
+            >
+              <p className="text-[10px] uppercase tracking-widest text-[#D4AF37] font-semibold">
+                Alerta Noctabooks
+              </p>
+              <p className="text-xs font-semibold text-[#F5EFE6] mt-0.5 truncate">
+                {activeVisualAlert.title}
+              </p>
+              <p className="text-[11px] text-[#E3D8CA] mt-1 line-clamp-2 leading-relaxed">
+                {activeVisualAlert.detail}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveVisualAlert(null)}
+              className="p-1 text-[#A89A8E] hover:text-[#F5EFE6]"
+              aria-label="Cerrar alerta visual"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

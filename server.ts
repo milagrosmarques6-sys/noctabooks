@@ -146,7 +146,7 @@ const PRIMARY_CREATOR_EMAILS = new Set([
   'noctabooks160@gmail.com',
 ]);
 let platformSettings = {
-  creatorEmail: 'evelincazanda@gmail.com',
+  creatorEmail: 'noctabooks160@gmail.com',
   publicRegistrationEnabled: true,
   maintenanceMessage:
     'El registro público de nuevos escritores, escritoras y lectores está temporalmente pausado por mantenimiento editorial.',
@@ -161,7 +161,7 @@ function isAuthorizedCreatorEmail(email: string): boolean {
 }
 const moderationReports: Array<{
   id: string;
-  targetType: 'chapter' | 'profile';
+  targetType: 'chapter' | 'profile' | 'comment';
   targetId: string;
   targetTitle: string;
   reporterEmail: string;
@@ -202,6 +202,129 @@ function isAdult(dobStr: string): boolean {
     age--;
   }
   return age >= 18;
+}
+
+function isGmailAddress(email: string): boolean {
+  return /^[^\s@]+@(gmail\.com|googlemail\.com)$/i.test(email.trim());
+}
+
+type VerificationPurpose = 'register' | 'recover';
+
+const VERIFICATION_HMAC_SECRET = crypto.randomBytes(32).toString('hex');
+
+interface EmailVerificationChallenge {
+  codeHash: string;
+  salt: string;
+  expiresAt: number;
+  lastSentAt: number;
+  needsActivation?: boolean;
+  attempts: number;
+  verified: boolean;
+}
+
+const emailVerificationChallenges = new Map<string, EmailVerificationChallenge>();
+
+function getChallengeKey(email: string, purpose: VerificationPurpose): string {
+  return `${purpose}:${email.trim().toLowerCase()}`;
+}
+
+function hashVerificationCode(
+  email: string,
+  purpose: VerificationPurpose,
+  code: string,
+  salt: string,
+): string {
+  return crypto
+    .createHmac('sha256', VERIFICATION_HMAC_SECRET)
+    .update(`${salt}:${purpose}:${email.trim().toLowerCase()}:${code.trim()}`)
+    .digest('hex');
+}
+
+function createVerifiedEmailToken(email: string, purpose: VerificationPurpose): string {
+  const cleanEmail = email.trim().toLowerCase();
+  const exp = Date.now() + 15 * 60 * 1000;
+  const payload = Buffer.from(JSON.stringify({ email: cleanEmail, purpose, exp })).toString(
+    'base64url',
+  );
+  const sig = crypto
+    .createHmac('sha256', VERIFICATION_HMAC_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyEmailToken(email: string, purpose: VerificationPurpose, token: string): boolean {
+  const cleanEmail = email.trim().toLowerCase();
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', VERIFICATION_HMAC_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      email?: string;
+      purpose?: VerificationPurpose;
+      exp?: number;
+    };
+    return (
+      parsed.email === cleanEmail &&
+      parsed.purpose === purpose &&
+      typeof parsed.exp === 'number' &&
+      Date.now() <= parsed.exp
+    );
+  } catch {
+    return false;
+  }
+}
+
+function verifyChallengeCode(
+  email: string,
+  purpose: VerificationPurpose,
+  code: string,
+): { ok: boolean; error?: string } {
+  const cleanEmail = email.trim().toLowerCase();
+  const cleanCode = String(code || '').trim();
+  const key = getChallengeKey(cleanEmail, purpose);
+  const challenge = emailVerificationChallenges.get(key);
+  if (!challenge) {
+    return {
+      ok: false,
+      error: 'Primero solicitá el código único de 6 dígitos a tu Gmail.',
+    };
+  }
+  if (Date.now() > challenge.expiresAt) {
+    emailVerificationChallenges.delete(key);
+    return {
+      ok: false,
+      error: 'El código de 6 dígitos venció (10 minutos). Tocá «Reenviar código» para pedir uno nuevo.',
+    };
+  }
+  if (challenge.attempts >= 5) {
+    emailVerificationChallenges.delete(key);
+    return {
+      ok: false,
+      error: 'Superaste el máximo de intentos. Solicitá un nuevo código en tu Gmail.',
+    };
+  }
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, error: 'Ingresá el código numérico de 6 dígitos enviado a tu Gmail.' };
+  }
+
+  challenge.attempts += 1;
+  const expectedHash = hashVerificationCode(cleanEmail, purpose, cleanCode, challenge.salt);
+  const a = Buffer.from(expectedHash, 'hex');
+  const b = Buffer.from(challenge.codeHash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { ok: false, error: 'El código ingresado no coincide. Revisá tu Gmail e intentá otra vez.' };
+  }
+
+  challenge.verified = true;
+  return { ok: true };
 }
 
 function runLocalZeroToleranceCheck(content: string): {
@@ -661,11 +784,106 @@ async function startServer() {
     return res.json({ ok: true, delegatedAdmins: Array.from(delegatedAdminEmails) });
   });
 
-  // Unified Registration (Reader & Writer)
+  // Issue unique 6-digit Gmail verification code (client dispatches via hidden FormSubmit form+iframe and shows backup notice)
+  app.post('/api/auth/send-verification-code', (req, res) => {
+    const { email, purpose } = req.body ?? {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const resolvedPurpose: VerificationPurpose = purpose === 'recover' ? 'recover' : 'register';
+
+    if (!cleanEmail || !isGmailAddress(cleanEmail)) {
+      return res.status(400).json({
+        error: 'Ingresá una dirección de Gmail válida (@gmail.com) para recibir tu código único de 6 dígitos.',
+      });
+    }
+
+    if (
+      resolvedPurpose === 'register' &&
+      !platformSettings.publicRegistrationEnabled &&
+      !isAuthorizedCreatorEmail(cleanEmail)
+    ) {
+      return res.status(503).json({
+        error: platformSettings.maintenanceMessage,
+        maintenance: true,
+      });
+    }
+
+    if (suspendedAccounts.has(cleanEmail)) {
+      return res.status(403).json({
+        error: 'Esta cuenta fue cerrada permanentemente por infringir las Leyes de Noctabooks.',
+        suspended: true,
+      });
+    }
+
+    const key = getChallengeKey(cleanEmail, resolvedPurpose);
+    const existing = emailVerificationChallenges.get(key);
+    const now = Date.now();
+    const cooldownMs = 20 * 1000;
+    if (existing && now - existing.lastSentAt < cooldownMs) {
+      const waitSec = Math.ceil((cooldownMs - (now - existing.lastSentAt)) / 1000);
+      return res.status(429).json({
+        error: `Esperá ${waitSec} segundos antes de solicitar un nuevo código.`,
+        cooldownSec: waitSec,
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const salt = crypto.randomBytes(16).toString('hex');
+    emailVerificationChallenges.set(key, {
+      codeHash: hashVerificationCode(cleanEmail, resolvedPurpose, code, salt),
+      salt,
+      expiresAt: now + 10 * 60 * 1000,
+      lastSentAt: now,
+      attempts: 0,
+      verified: false,
+    });
+
+    return res.json({
+      ok: true,
+      code,
+      expiresInMinutes: 10,
+      cooldownSec: 20,
+      message: `Enviamos tu código único de 6 dígitos a ${cleanEmail} y también te lo mostramos en el aviso interno de respaldo (vence en 10 minutos).`,
+    });
+  });
+
+  // Verify 6-digit Gmail code for registration or password recovery
+  app.post('/api/auth/verify-email-code', (req, res) => {
+    const { email, purpose, code } = req.body ?? {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const resolvedPurpose: VerificationPurpose = purpose === 'recover' ? 'recover' : 'register';
+    if (!cleanEmail || !isGmailAddress(cleanEmail)) {
+      return res.status(400).json({ error: 'Ingresá tu dirección de Gmail válida (@gmail.com).' });
+    }
+    const result = verifyChallengeCode(cleanEmail, resolvedPurpose, String(code || ''));
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+    const verificationToken = createVerifiedEmailToken(cleanEmail, resolvedPurpose);
+    return res.json({
+      ok: true,
+      verificationToken,
+      message: 'Código verificado correctamente ✓',
+    });
+  });
+
+  // Unified Registration (Reader & Writer) — requires verified 6-digit Gmail code (no SMTP)
   app.post('/api/auth/register', (req, res) => {
-    const { name, email, dob, acceptedLaws, acceptedCopyright } = req.body ?? {};
+    const {
+      name,
+      legalFirstName,
+      legalLastName,
+      email,
+      dob,
+      passwordLength,
+      verificationCode,
+      verificationToken,
+      acceptedLaws,
+      acceptedCopyright,
+    } = req.body ?? {};
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanName = String(name || '').trim();
+    const cleanFirst = String(legalFirstName || '').trim();
+    const cleanLast = String(legalLastName || '').trim();
 
     if (!platformSettings.publicRegistrationEnabled && !isAuthorizedCreatorEmail(cleanEmail)) {
       return res.status(503).json({
@@ -674,11 +892,21 @@ async function startServer() {
       });
     }
 
-    if (!cleanName || cleanName.length < 2) {
-      return res.status(400).json({ error: 'Ingresá tu nombre o seudónimo literario.' });
+    if (!cleanFirst || cleanFirst.length < 2 || !cleanLast || cleanLast.length < 2) {
+      return res.status(400).json({
+        error: 'Ingresá tu nombre y apellido reales (quedarán 100 % privados).',
+      });
     }
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      return res.status(400).json({ error: 'Ingresá un correo electrónico válido.' });
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({ error: 'Ingresá tu apodo o nombre de pluma público.' });
+    }
+    if (!cleanEmail || !isGmailAddress(cleanEmail)) {
+      return res.status(400).json({
+        error: 'Ingresá una dirección de Gmail válida (@gmail.com) para confirmar tu registro.',
+      });
+    }
+    if (typeof passwordLength === 'number' && passwordLength < 8) {
+      return res.status(400).json({ error: 'Creá una contraseña segura de al menos 8 caracteres.' });
     }
     if (suspendedAccounts.has(cleanEmail)) {
       const record = suspendedAccounts.get(cleanEmail)!;
@@ -700,9 +928,29 @@ async function startServer() {
       });
     }
 
+    const hasValidToken =
+      typeof verificationToken === 'string' &&
+      verifyEmailToken(cleanEmail, 'register', verificationToken);
+    if (!hasValidToken) {
+      const codeCheck = verifyChallengeCode(
+        cleanEmail,
+        'register',
+        String(verificationCode || ''),
+      );
+      if (!codeCheck.ok) {
+        return res.status(400).json({
+          error:
+            codeCheck.error ||
+            'Ingresá el código único de 6 dígitos enviado a tu Gmail para activar tu cuenta.',
+        });
+      }
+    }
+    emailVerificationChallenges.delete(getChallengeKey(cleanEmail, 'register'));
+
     const isPrimaryCreator = isAuthorizedCreatorEmail(cleanEmail);
     return res.json({
       ok: true,
+      gmailVerified: true,
       user: {
         id: `usr_${Buffer.from(cleanEmail).toString('hex').slice(0, 10)}`,
         name: cleanName,
@@ -718,6 +966,46 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       },
     });
+  });
+
+  // Password Recovery confirmation — requires verified 6-digit Gmail code (no SMTP)
+  app.post('/api/auth/recover-password', (req, res) => {
+    const { email, passwordLength, verificationCode, verificationToken } = req.body ?? {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+
+    if (!cleanEmail || !isGmailAddress(cleanEmail)) {
+      return res.status(400).json({ error: 'Ingresá tu dirección de Gmail registrada (@gmail.com).' });
+    }
+    if (suspendedAccounts.has(cleanEmail)) {
+      return res.status(403).json({
+        error: 'Esta cuenta fue cerrada permanentemente por infringir las Leyes de Noctabooks.',
+        suspended: true,
+      });
+    }
+    if (typeof passwordLength !== 'number' || passwordLength < 8) {
+      return res.status(400).json({ error: 'La nueva contraseña debe tener al menos 8 caracteres.' });
+    }
+
+    const hasValidToken =
+      typeof verificationToken === 'string' &&
+      verifyEmailToken(cleanEmail, 'recover', verificationToken);
+    if (!hasValidToken) {
+      const codeCheck = verifyChallengeCode(
+        cleanEmail,
+        'recover',
+        String(verificationCode || ''),
+      );
+      if (!codeCheck.ok) {
+        return res.status(400).json({
+          error:
+            codeCheck.error ||
+            'Debés validar el código único de 6 dígitos enviado a tu Gmail antes de cambiar la clave.',
+        });
+      }
+    }
+    emailVerificationChallenges.delete(getChallengeKey(cleanEmail, 'recover'));
+
+    return res.json({ ok: true });
   });
 
   // Moderation Gate before publishing/saving chapters
@@ -856,9 +1144,15 @@ Devuelve un JSON estricto indicando si se permite la publicación.`,
     if (!targetId || !reason) {
       return res.status(400).json({ error: 'Indicá el motivo de la denuncia.' });
     }
+    const resolvedType =
+      targetType === 'comment'
+        ? ('comment' as const)
+        : targetType === 'profile'
+          ? ('profile' as const)
+          : ('chapter' as const);
     const report = {
       id: `rep_${Date.now()}`,
-      targetType: targetType === 'profile' ? ('profile' as const) : ('chapter' as const),
+      targetType: resolvedType,
       targetId: String(targetId),
       targetTitle: String(targetTitle || targetId),
       reporterEmail: String(reporterEmail || 'anonima@noctabooks.app'),

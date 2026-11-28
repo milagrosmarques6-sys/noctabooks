@@ -38,12 +38,42 @@ import {
 import { parseManuscriptFile } from '../utils/fileParser';
 import {
   bakeCoverImageForExport,
+  DEFAULT_QUOTE_CARD_DESIGN,
   QUOTE_CARD_DIMENSIONS,
 } from '../utils/quoteCardPresets';
 import { AnnualReadingSummary } from './AnnualReadingSummary';
 import { QuoteCardCanvas } from './QuoteCardCanvas';
 import { QuoteCardEditorModal } from './QuoteCardEditorModal';
 import { ReadingGoalCard } from './ReadingGoalCard';
+
+class LibraryErrorBoundary extends React.Component<
+  { children: React.ReactNode; fallbackTitle?: string },
+  { hasError: boolean }
+> {
+  constructor(props: { children: React.ReactNode; fallbackTitle?: string }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(err: unknown) {
+    console.error('Library section error recovered:', err);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-2xl border border-[#5C1624] bg-[#140F11] p-5 text-xs text-[#C9BFAF]">
+          {this.props.fallbackTitle || 'No se pudo mostrar esta tarjeta por datos incompletos, pero el resto de tu biblioteca sigue disponible.'}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 interface LibraryViewProps {
   entries: LibraryEntry[];
@@ -83,11 +113,11 @@ const GENRE_OPTIONS: Array<Exclude<NovelCategory, 'Todas'>> = [
 const AUTHOR_COLORS = ['#D4AF37', '#C084FC', '#6EE7B7', '#F9A8D4', '#7DD3FC'];
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  entries,
-  novels,
-  readingLists,
-  savedCards,
-  readingStreak,
+  entries: rawEntries,
+  novels: rawNovels,
+  readingLists: rawReadingLists,
+  savedCards: rawSavedCards,
+  readingStreak: rawReadingStreak,
   readingGoal,
   currentUserName,
   onUpdateReadingGoal,
@@ -104,6 +134,115 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onDuplicateQuoteCard,
   onDeleteQuoteCard,
 }) => {
+  const safeEntries = useMemo<LibraryEntry[]>(() => {
+    if (!Array.isArray(rawEntries)) return [];
+    const todayIso = new Date().toISOString().slice(0, 10);
+    return rawEntries
+      .filter((item): item is LibraryEntry => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const numericRating = Number(item.rating);
+        const safeStatus: LibraryStatus = STATUS_OPTIONS.includes(item.status)
+          ? item.status
+          : 'Pendiente';
+        return {
+          ...item,
+          id: typeof item.id === 'string' && item.id ? item.id : `lib_safe_${idx}`,
+          title: typeof item.title === 'string' && item.title.trim() ? item.title : 'Obra sin título',
+          author:
+            typeof item.author === 'string' && item.author.trim()
+              ? item.author
+              : 'Autor/a desconocido/a',
+          authorColor:
+            typeof item.authorColor === 'string' && item.authorColor.startsWith('#')
+              ? item.authorColor
+              : '#D4AF37',
+          status: safeStatus,
+          rating: Number.isFinite(numericRating)
+            ? Math.max(0, Math.min(5, numericRating))
+            : 4.5,
+          exactDate:
+            typeof item.exactDate === 'string' && item.exactDate ? item.exactDate : todayIso,
+          seriesLabel:
+            typeof item.seriesLabel === 'string' && item.seriesLabel
+              ? item.seriesLabel
+              : 'Autoconclusivo',
+          personalNotes: typeof item.personalNotes === 'string' ? item.personalNotes : '',
+          importedChapters: Array.isArray(item.importedChapters) ? item.importedChapters : undefined,
+        };
+      });
+  }, [rawEntries]);
+
+  const safeNovels = useMemo<Novel[]>(
+    () =>
+      Array.isArray(rawNovels)
+        ? rawNovels.filter((n): n is Novel => Boolean(n && typeof n === 'object' && n.id))
+        : [],
+    [rawNovels],
+  );
+
+  const safeReadingLists = useMemo<ReadingList[]>(() => {
+    if (!Array.isArray(rawReadingLists)) return [];
+    return rawReadingLists
+      .filter((l): l is ReadingList => Boolean(l && typeof l === 'object'))
+      .map((l, idx) => ({
+        ...l,
+        id: typeof l.id === 'string' && l.id ? l.id : `list_safe_${idx}`,
+        title: typeof l.title === 'string' && l.title ? l.title : 'Estantería sin título',
+        description: typeof l.description === 'string' ? l.description : '',
+        curatorName: typeof l.curatorName === 'string' ? l.curatorName : currentUserName || 'Lector/a',
+        novelIds: Array.isArray(l.novelIds) ? l.novelIds : [],
+        shareSlug: typeof l.shareSlug === 'string' ? l.shareSlug : `lista-${idx}`,
+        likesCount: Number.isFinite(Number(l.likesCount)) ? Number(l.likesCount) : 0,
+        createdAt: typeof l.createdAt === 'string' ? l.createdAt : '',
+      }));
+  }, [rawReadingLists, currentUserName]);
+
+  const safeSavedCards = useMemo<SavedQuoteCard[]>(() => {
+    if (!Array.isArray(rawSavedCards)) return [];
+    const nowIso = new Date().toISOString();
+    return rawSavedCards
+      .filter((c): c is SavedQuoteCard => Boolean(c && typeof c === 'object'))
+      .map((c, idx) => ({
+        ...c,
+        id: typeof c.id === 'string' && c.id ? c.id : `qcard_safe_${idx}`,
+        novelId: typeof c.novelId === 'string' ? c.novelId : '',
+        novelTitle:
+          typeof c.novelTitle === 'string' && c.novelTitle ? c.novelTitle : 'Obra sin título',
+        chapterId: typeof c.chapterId === 'string' ? c.chapterId : '',
+        chapterTitle: typeof c.chapterTitle === 'string' ? c.chapterTitle : '',
+        authorName:
+          typeof c.authorName === 'string' && c.authorName ? c.authorName : 'Autor/a Noctabooks',
+        quoteText: typeof c.quoteText === 'string' ? c.quoteText : '',
+        design: {
+          ...DEFAULT_QUOTE_CARD_DESIGN,
+          ...(c.design && typeof c.design === 'object' ? c.design : {}),
+        },
+        createdAt: typeof c.createdAt === 'string' && c.createdAt ? c.createdAt : nowIso,
+        updatedAt: typeof c.updatedAt === 'string' && c.updatedAt ? c.updatedAt : nowIso,
+      }));
+  }, [rawSavedCards]);
+
+  const safeReadingStreak = useMemo<ReadingStreakState>(() => {
+    const base = rawReadingStreak && typeof rawReadingStreak === 'object' ? rawReadingStreak : undefined;
+    return {
+      consecutiveNights: Number.isFinite(Number(base?.consecutiveNights))
+        ? Number(base?.consecutiveNights)
+        : 0,
+      lastReadDate: typeof base?.lastReadDate === 'string' ? base.lastReadDate : '',
+      midnightMinutes: Number.isFinite(Number(base?.midnightMinutes))
+        ? Number(base?.midnightMinutes)
+        : 0,
+      totalReadingMinutes: Number.isFinite(Number(base?.totalReadingMinutes))
+        ? Number(base?.totalReadingMinutes)
+        : 0,
+      unlockedBadges: Array.isArray(base?.unlockedBadges) ? base.unlockedBadges : [],
+      dailyMinutes:
+        base?.dailyMinutes && typeof base.dailyMinutes === 'object' ? base.dailyMinutes : {},
+      monthlyMinutes:
+        base?.monthlyMinutes && typeof base.monthlyMinutes === 'object' ? base.monthlyMinutes : {},
+    };
+  }, [rawReadingStreak]);
+
   const [viewMode, setViewMode] = useState<'table' | 'gallery' | 'lists' | 'cards'>('table');
   const [search, setSearch] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
@@ -138,32 +277,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return entries.filter(
+    return safeEntries.filter(
       (e) =>
         !q ||
         e.title.toLowerCase().includes(q) ||
         e.author.toLowerCase().includes(q) ||
         e.seriesLabel.toLowerCase().includes(q),
     );
-  }, [entries, search]);
+  }, [safeEntries, search]);
 
   // Resumen Anual de Lectura
   const summary = useMemo(() => {
     const currentYear = String(new Date().getFullYear());
-    const finished = entries.filter((e) => e.status === 'Terminado');
-    const reading = entries.filter((e) => e.status === 'Leyendo');
+    const finished = safeEntries.filter((e) => e.status === 'Terminado');
+    const reading = safeEntries.filter((e) => e.status === 'Leyendo');
     const avgRating =
-      entries.length > 0
-        ? entries.reduce((sum, e) => sum + e.rating, 0) / entries.length
+      safeEntries.length > 0
+        ? safeEntries.reduce((sum, e) => sum + (Number.isFinite(e.rating) ? e.rating : 0), 0) /
+          safeEntries.length
         : 0;
-    const thisYearCount = entries.filter((e) => e.exactDate.startsWith(currentYear)).length;
+    const thisYearCount = safeEntries.filter((e) => (e.exactDate || '').startsWith(currentYear)).length;
     return {
       finishedCount: finished.length,
       readingCount: reading.length,
       avgRating: avgRating.toFixed(1).replace('.', ','),
       thisYearCount,
     };
-  }, [entries]);
+  }, [safeEntries]);
 
   const handleLookupIsbn = async () => {
     if (!isbnInput.trim()) return;
@@ -231,7 +371,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       setFormError('Completá el título y el nombre del autor o autora.');
       return;
     }
-    const color = AUTHOR_COLORS[entries.length % AUTHOR_COLORS.length];
+    const color = AUTHOR_COLORS[safeEntries.length % AUTHOR_COLORS.length];
     onAddEntry({
       id: `lib_${Date.now()}`,
       title: title.trim(),
@@ -388,23 +528,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       </section>
 
-      <ReadingGoalCard
-        readingStreak={readingStreak}
-        readingGoal={readingGoal}
-        onSaveGoal={onUpdateReadingGoal}
-      />
+      <LibraryErrorBoundary fallbackTitle="Meta de lectura temporalmente no disponible.">
+        <ReadingGoalCard
+          readingStreak={safeReadingStreak}
+          readingGoal={readingGoal}
+          onSaveGoal={onUpdateReadingGoal}
+        />
+      </LibraryErrorBoundary>
 
-      <AnnualReadingSummary
-        readingStreak={readingStreak}
-        library={entries}
-        novels={novels}
-        onActionEmptyLibrary={() => {
-          setAddMode('manual');
-          setUploadCopyrightConfirmed(false);
-          setFormError(null);
-          setShowAddModal(true);
-        }}
-      />
+      <LibraryErrorBoundary fallbackTitle="Resumen anual temporalmente no disponible.">
+        <AnnualReadingSummary
+          readingStreak={safeReadingStreak}
+          library={safeEntries}
+          novels={safeNovels}
+          onActionEmptyLibrary={() => {
+            setAddMode('manual');
+            setUploadCopyrightConfirmed(false);
+            setFormError(null);
+            setShowAddModal(true);
+          }}
+        />
+      </LibraryErrorBoundary>
 
       {/* Toolbar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
@@ -451,7 +595,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             }`}
           >
             <Library className="w-3.5 h-3.5 text-[#D4AF37]" />
-            <span>Mis Estanterías ({readingLists.length})</span>
+            <span>Mis Estanterías ({safeReadingLists.length})</span>
           </button>
           <button
             onClick={() => setViewMode('cards')}
@@ -462,7 +606,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             }`}
           >
             <Quote className="w-3.5 h-3.5 text-[#D4AF37]" />
-            <span>Mis Tarjetas ({savedCards.length})</span>
+            <span>Mis Tarjetas ({safeSavedCards.length})</span>
           </button>
         </div>
       </div>
@@ -482,7 +626,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                setListNovelIds(novels.slice(0, 2).map((n) => n.id));
+                setListNovelIds(safeNovels.slice(0, 2).map((n) => n.id));
                 setShowNewListModal(true);
               }}
               className="flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2.5 text-xs font-semibold text-[#0B090A] hover:bg-[#E0BE4C] whitespace-nowrap min-h-[42px]"
@@ -492,7 +636,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </button>
           </div>
 
-          {readingLists.length === 0 ? (
+          {safeReadingLists.length === 0 ? (
             <div className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-8 text-center space-y-2">
               <Library className="w-7 h-7 text-[#D4AF37] mx-auto" />
               <p className="font-display text-2xl font-semibold text-[#F5EFE6]">
@@ -504,7 +648,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {readingLists
+              {safeReadingLists
                 .filter(
                   (l) =>
                     !search.trim() ||
@@ -512,7 +656,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     l.description.toLowerCase().includes(search.toLowerCase()),
                 )
                 .map((list) => {
-                  const listNovels = novels.filter((n) => list.novelIds.includes(n.id));
+                  const listNovels = safeNovels.filter((n) => list.novelIds.includes(n.id));
                   const shareUrl = `${window.location.origin}/?lista=${encodeURIComponent(list.shareSlug)}`;
                   return (
                     <article
@@ -660,11 +804,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </p>
             </div>
             <span className="font-mono-tabular text-xs rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-1.5 text-[#D4AF37]">
-              {savedCards.length} guardada(s)
+              {safeSavedCards.length} guardada(s)
             </span>
           </div>
 
-          {savedCards.length === 0 ? (
+          {safeSavedCards.length === 0 ? (
             <div className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-10 text-center space-y-2.5">
               <Quote className="w-8 h-8 text-[#D4AF37] mx-auto" />
               <h4 className="font-display text-2xl font-semibold text-[#F5EFE6]">
@@ -676,7 +820,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {savedCards
+              {safeSavedCards
                 .filter((card) => {
                   const q = search.trim().toLowerCase();
                   if (!q) return true;
@@ -700,34 +844,36 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     >
                       {/* Miniature Live Preview */}
                       <div className="flex items-center justify-center rounded-xl border border-[#251116] bg-[#0B090A] p-3 min-h-[220px]">
-                        <div
-                          style={{
-                            width: `${Math.round(dims.width * thumbScale)}px`,
-                            height: `${Math.round(dims.height * thumbScale)}px`,
-                            position: 'relative',
-                            overflow: 'hidden',
-                            borderRadius: '8px',
-                            boxShadow: '0 10px 28px rgba(0,0,0,0.55)',
-                          }}
-                        >
+                        <LibraryErrorBoundary fallbackTitle="Vista previa no disponible.">
                           <div
                             style={{
-                              width: `${dims.width}px`,
-                              height: `${dims.height}px`,
-                              transform: `scale(${thumbScale})`,
-                              transformOrigin: 'top left',
-                              pointerEvents: 'none',
+                              width: `${Math.round(dims.width * thumbScale)}px`,
+                              height: `${Math.round(dims.height * thumbScale)}px`,
+                              position: 'relative',
+                              overflow: 'hidden',
+                              borderRadius: '8px',
+                              boxShadow: '0 10px 28px rgba(0,0,0,0.55)',
                             }}
                           >
-                            <QuoteCardCanvas
-                              quoteText={card.quoteText}
-                              novelTitle={card.novelTitle}
-                              chapterTitle={card.chapterTitle}
-                              authorName={card.authorName}
-                              design={card.design}
-                            />
+                            <div
+                              style={{
+                                width: `${dims.width}px`,
+                                height: `${dims.height}px`,
+                                transform: `scale(${thumbScale})`,
+                                transformOrigin: 'top left',
+                                pointerEvents: 'none',
+                              }}
+                            >
+                              <QuoteCardCanvas
+                                quoteText={card.quoteText}
+                                novelTitle={card.novelTitle}
+                                chapterTitle={card.chapterTitle}
+                                authorName={card.authorName}
+                                design={card.design}
+                              />
+                            </div>
                           </div>
-                        </div>
+                        </LibraryErrorBoundary>
                       </div>
 
                       {/* Metadata */}
@@ -737,7 +883,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                             {dims.label}
                           </span>
                           <span className="font-mono-tabular text-[10px] text-[#8D7D72]">
-                            {card.updatedAt.slice(0, 10)}
+                            {(card.updatedAt || '').slice(0, 10)}
                           </span>
                         </div>
                         <h4 className="font-display text-lg font-semibold text-[#F5EFE6] truncate">
@@ -814,15 +960,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="rounded-2xl border border-[#D4AF37]/35 bg-[#140F11] p-10 text-center space-y-3">
           <BookOpen className="w-8 h-8 text-[#D4AF37] mx-auto" />
           <p className="font-mono-tabular text-xs uppercase tracking-widest text-[#D4AF37]">
-            {entries.length === 0 ? '0 libros guardados' : 'Sin coincidencias'}
+            {safeEntries.length === 0 ? '0 libros guardados' : 'Sin coincidencias'}
           </p>
           <h3 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5EFE6]">
-            {entries.length === 0
+            {safeEntries.length === 0
               ? 'Tu biblioteca privada aguarda su primera historia'
               : 'Ningún libro coincide con tu búsqueda'}
           </h3>
           <p className="text-xs leading-relaxed text-[#C9BFAF] max-w-lg mx-auto">
-            {entries.length === 0
+            {safeEntries.length === 0
               ? 'Descubrí las primeras obras de nuestros Escritores y Escritoras Fundadores en Inicio o subí tus manuscritos privados para leerlos sin conexión.'
               : 'Probá con otro título, autor/a o saga.'}
           </p>
@@ -1235,7 +1381,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs text-[#C9BFAF] mb-1">
-                  Calificación ({selectedDetail.rating.toFixed(1).replace('.', ',')})
+                  Calificación ({(Number.isFinite(selectedDetail.rating) ? selectedDetail.rating : 0).toFixed(1).replace('.', ',')})
                 </label>
                 <input
                   type="range"
@@ -1372,7 +1518,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <div>
                 <p className="text-xs text-[#C9BFAF] mb-2">Elegí las novelas de Noctabooks</p>
                 <div className="max-h-44 overflow-y-auto space-y-2 pr-1">
-                  {novels.map((n) => {
+                  {safeNovels.map((n) => {
                     const checked = listNovelIds.includes(n.id);
                     return (
                       <label

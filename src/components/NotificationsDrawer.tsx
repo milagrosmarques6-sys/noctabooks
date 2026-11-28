@@ -5,6 +5,8 @@ import {
   BellRing,
   BookOpen,
   Crown,
+  LifeBuoy,
+  Mail,
   MessageSquare,
   ShieldAlert,
   Sparkles,
@@ -13,17 +15,29 @@ import {
 } from 'lucide-react';
 import type { AppNotification } from '../types';
 import {
+  detectLikelyIncognito,
   getActivePushSubscription,
   getNotificationPermission,
+  isInsidePreviewIframe,
   sendTestWebPush,
   subscribeToWebPush,
   unsubscribeFromWebPush,
+  type PushSubscribeReason,
 } from '../utils/pushNotifications';
+import { PushPermissionHelpCard } from './PushPermissionHelpCard';
+import {
+  getInAppAlertsEnabled,
+  IN_APP_ALERTS_CHANGED_EVENT,
+} from '../utils/inAppAlerts';
 
 interface NotificationsDrawerProps {
   open: boolean;
   notifications: AppNotification[];
   userEmail?: string;
+  isCreator?: boolean;
+  gmailConnected?: boolean;
+  gmailEmail?: string | null;
+  onOpenCreatorGmailSettings?: () => void;
   onClose: () => void;
   onMarkAllRead: () => void;
 }
@@ -32,6 +46,10 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
   open,
   notifications,
   userEmail,
+  isCreator = false,
+  gmailConnected = false,
+  gmailEmail,
+  onOpenCreatorGmailSettings,
   onClose,
   onMarkAllRead,
 }) => {
@@ -39,13 +57,43 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
   const [pushLoading, setPushLoading] = useState(false);
   const [pushTesting, setPushTesting] = useState(false);
   const [pushStatusMsg, setPushStatusMsg] = useState<string | null>(null);
+  const [pushIssueReason, setPushIssueReason] = useState<PushSubscribeReason | null>(null);
+  const [inAppAlertsOn, setInAppAlertsOn] = useState<boolean>(() => getInAppAlertsEnabled());
+
+  useEffect(() => {
+    const syncInApp = () => setInAppAlertsOn(getInAppAlertsEnabled());
+    window.addEventListener(IN_APP_ALERTS_CHANGED_EVENT, syncInApp);
+    return () => window.removeEventListener(IN_APP_ALERTS_CHANGED_EVENT, syncInApp);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     let active = true;
-    getActivePushSubscription().then((sub) => {
-      if (active) {
-        setPushSubscribed(Boolean(sub));
+    setInAppAlertsOn(getInAppAlertsEnabled());
+    Promise.all([
+      getActivePushSubscription(),
+      detectLikelyIncognito(),
+    ]).then(([sub, likelyIncognito]) => {
+      if (!active) return;
+      const subscribed = Boolean(sub);
+      setPushSubscribed(subscribed);
+      if (subscribed) {
+        setPushIssueReason(null);
+        return;
+      }
+      const permission = getNotificationPermission();
+      if (permission === 'denied') {
+        setPushIssueReason(
+          isInsidePreviewIframe() || likelyIncognito
+            ? 'iframe_or_incognito'
+            : 'blocked_browser',
+        );
+      } else if (permission === 'unsupported') {
+        setPushIssueReason(
+          isInsidePreviewIframe() || likelyIncognito
+            ? 'iframe_or_incognito'
+            : 'unsupported',
+        );
       }
     });
     return () => {
@@ -55,19 +103,24 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
 
   if (!open) return null;
 
-  const permissionState = getNotificationPermission();
-
   const handleTogglePush = async () => {
     setPushLoading(true);
     setPushStatusMsg(null);
     if (pushSubscribed) {
       const res = await unsubscribeFromWebPush();
       setPushSubscribed(false);
+      setPushIssueReason(null);
       setPushStatusMsg(res.message);
     } else {
       const res = await subscribeToWebPush(userEmail);
       setPushSubscribed(res.subscribed);
-      setPushStatusMsg(res.message);
+      if (res.ok && res.subscribed) {
+        setPushIssueReason(null);
+        setPushStatusMsg(res.message);
+      } else {
+        setPushIssueReason(res.reason || 'blocked_browser');
+        setPushStatusMsg(res.message);
+      }
     }
     setPushLoading(false);
   };
@@ -93,6 +146,8 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
         return <Crown className="w-4 h-4 text-[#D4AF37]" />;
       case 'report':
         return <ShieldAlert className="w-4 h-4 text-red-400" />;
+      case 'help_inbox':
+        return <LifeBuoy className="w-4 h-4 text-[#D4AF37]" />;
       default:
         return <Sparkles className="w-4 h-4 text-[#D4AF37]" />;
     }
@@ -118,7 +173,7 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
         </div>
 
         {/* Web Push Subscription Banner */}
-        <div className="px-5 py-3.5 border-b border-[#3B161E] bg-[#170D11] space-y-2">
+        <div className="px-5 py-3.5 border-b border-[#3B161E] bg-[#170D11] space-y-2.5">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-xs font-semibold text-[#F5EFE6]">
@@ -160,15 +215,51 @@ export const NotificationsDrawer: React.FC<NotificationsDrawerProps> = ({
               </button>
             </div>
           </div>
-          {permissionState === 'denied' && !pushStatusMsg && (
-            <p className="text-[11px] text-amber-300">
-              Las notificaciones están bloqueadas en tu navegador. Habilitalas desde el icono del candado junto a la URL.
-            </p>
-          )}
-          {pushStatusMsg && (
-            <p className="text-[11px] text-[#D4AF37]">{pushStatusMsg}</p>
+
+          {pushIssueReason ? (
+            <PushPermissionHelpCard
+              reason={pushIssueReason}
+              statusMessage={pushStatusMsg}
+              onRetryPush={handleTogglePush}
+            />
+          ) : (
+            <>
+              {pushStatusMsg && (
+                <p className="text-[11px] text-[#D4AF37]">{pushStatusMsg}</p>
+              )}
+              {inAppAlertsOn && !pushSubscribed && (
+                <p className="text-[11px] text-emerald-300">
+                  Alertas sonoras y visuales dentro de la app activadas ✓
+                </p>
+              )}
+            </>
           )}
         </div>
+
+        {isCreator && (
+          <div className="px-5 py-3 border-b border-[#3B161E] bg-[#140B0E] flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Mail className="w-4 h-4 text-[#D4AF37] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[#F5EFE6]">
+                  Alertas automáticas a Gmail (FormSubmit)
+                </p>
+                <p className="text-[11px] text-[#C9BFAF] truncate">
+                  {gmailEmail || userEmail || 'Activo sin SMTP ni claves'}
+                </p>
+              </div>
+            </div>
+            {onOpenCreatorGmailSettings && (
+              <button
+                type="button"
+                onClick={onOpenCreatorGmailSettings}
+                className="rounded-lg px-2.5 py-1.5 text-[11px] font-semibold shrink-0 transition-colors border border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:bg-emerald-900/40"
+              >
+                {gmailConnected ? 'Activo ✓' : 'Configurar / Probar'}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center justify-between px-5 py-3 border-b border-[#251116] text-xs">
           <span className="text-[#C9BFAF]">

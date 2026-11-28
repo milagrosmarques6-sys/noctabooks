@@ -8,10 +8,12 @@ import {
   Clock,
   Copy,
   Crown,
+  Flag,
   Gift,
   GitFork,
   History,
   KeyRound,
+  LifeBuoy,
   LogOut,
   MessageSquare,
   Monitor,
@@ -47,8 +49,14 @@ import {
   removeSubscribedPushDevice,
   subscribeToWebPush,
   type PushDeviceInfo,
+  type PushSubscribeReason,
 } from '../utils/pushNotifications';
+import {
+  COMMENT_MODERATION_REMINDER,
+  moderateCommentText,
+} from '../utils/commentModeration';
 import { AnnualReadingSummary } from './AnnualReadingSummary';
+import { PushPermissionHelpCard } from './PushPermissionHelpCard';
 
 interface ProfileViewProps {
   user: UserAccount;
@@ -64,6 +72,9 @@ interface ProfileViewProps {
   onAddFanClubPost: (post: FanClubPost) => void;
   onVoteFanClubPoll: (postId: string, optionId: string) => void;
   onOpenCreatorPanel: () => void;
+  onOpenHelpCenter?: () => void;
+  onReportComment?: (postId: string, authorName: string, excerpt: string) => void;
+  onAccountSuspended?: (law: string, reason: string) => void;
   onRedeemFounderCode: (code: string) => { ok: boolean; message: string };
   onLogout: () => void;
 }
@@ -82,6 +93,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onAddFanClubPost,
   onVoteFanClubPoll,
   onOpenCreatorPanel,
+  onOpenHelpCenter,
+  onReportComment,
+  onAccountSuspended,
   onRedeemFounderCode,
   onLogout,
 }) => {
@@ -96,6 +110,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [newPostTitle, setNewPostTitle] = useState('');
   const [newPostBody, setNewPostBody] = useState('');
   const [newPostType, setNewPostType] = useState<FanClubPost['type']>('debate');
+  const [fanClubModError, setFanClubModError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedInviteLink, setCopiedInviteLink] = useState(false);
   const [notifSavedHint, setNotifSavedHint] = useState(false);
@@ -103,6 +118,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [devicesStatusMsg, setDevicesStatusMsg] = useState<string | null>(null);
+  const [devicesIssueReason, setDevicesIssueReason] = useState<PushSubscribeReason | null>(null);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [subscribingDevice, setSubscribingDevice] = useState(false);
   const [recentHistory, setRecentHistory] = useState<ReadingStateRecord[]>([]);
@@ -168,12 +184,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setSubscribingDevice(true);
     setDevicesError(null);
     setDevicesStatusMsg(null);
+    setDevicesIssueReason(null);
     const res = await subscribeToWebPush(user.email);
     setSubscribingDevice(false);
     if (res.ok && res.subscribed) {
+      setDevicesIssueReason(null);
       setDevicesStatusMsg(res.message);
       await loadPushDevices();
     } else {
+      setDevicesIssueReason(res.reason || 'blocked_browser');
       setDevicesError(res.message);
     }
   };
@@ -266,7 +285,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               )}
             </div>
             <p className="text-xs text-[#C9BFAF] font-mono-tabular">
-              {user.role} · Privacidad activa (correo oculto)
+              {user.role} · Privacidad activa (nombre, apellido y Gmail privados · solo se muestra tu apodo)
             </p>
           </div>
 
@@ -278,6 +297,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               >
                 <Crown className="w-3.5 h-3.5" />
                 <span>Panel de Creador/a</span>
+              </button>
+            )}
+            {onOpenHelpCenter && (
+              <button
+                type="button"
+                onClick={onOpenHelpCenter}
+                className="flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/50 bg-[#5C1624] px-3.5 py-2 text-xs font-medium text-[#F5EFE6] hover:bg-[#701B2D]"
+              >
+                <LifeBuoy className="w-3.5 h-3.5 text-[#D4AF37]" />
+                <span>Centro de Ayuda y Pedidos</span>
               </button>
             )}
             <button
@@ -658,11 +687,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
 
-        {devicesError && (
-          <p className="text-xs text-red-300">{devicesError}</p>
-        )}
-        {devicesStatusMsg && (
-          <p className="text-xs text-[#D4AF37]">{devicesStatusMsg}</p>
+        {devicesIssueReason ? (
+          <PushPermissionHelpCard
+            reason={devicesIssueReason}
+            statusMessage={devicesError}
+            onRetryPush={handleSubscribeCurrentDevice}
+          />
+        ) : (
+          <>
+            {devicesError && (
+              <p className="text-xs text-red-300">{devicesError}</p>
+            )}
+            {devicesStatusMsg && (
+              <p className="text-xs text-[#D4AF37]">{devicesStatusMsg}</p>
+            )}
+          </>
         )}
 
         {devicesLoading ? (
@@ -955,10 +994,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </p>
         </div>
 
+        <p className="rounded-xl border border-[#3B161E] bg-[#0B090A] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#C9BFAF]">
+          {COMMENT_MODERATION_REMINDER}
+        </p>
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            setFanClubModError(null);
             if (!newPostTitle.trim() || !newPostBody.trim()) return;
+            const check = moderateCommentText(`${newPostTitle.trim()} ${newPostBody.trim()}`);
+            if (!check.allowed) {
+              setFanClubModError(check.reason);
+              if (check.severity === 'zero_tolerance' && onAccountSuspended) {
+                onAccountSuspended(check.violatedLaw, check.reason);
+              }
+              return;
+            }
             onAddFanClubPost({
               id: `fc_${Date.now()}`,
               type: newPostType,
@@ -984,14 +1036,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <input
             type="text"
             value={newPostTitle}
-            onChange={(e) => setNewPostTitle(e.target.value)}
+            onChange={(e) => {
+              setNewPostTitle(e.target.value);
+              if (fanClubModError) setFanClubModError(null);
+            }}
             placeholder="Título del tema o adelanto"
             className="rounded-lg border border-[#3B161E] bg-[#140F11] px-3 py-2 text-xs text-[#F5EFE6]"
           />
           <input
             type="text"
             value={newPostBody}
-            onChange={(e) => setNewPostBody(e.target.value)}
+            onChange={(e) => {
+              setNewPostBody(e.target.value);
+              if (fanClubModError) setFanClubModError(null);
+            }}
             placeholder="Escribí tu mensaje para el club..."
             className="rounded-lg border border-[#3B161E] bg-[#140F11] px-3 py-2 text-xs text-[#F5EFE6]"
           />
@@ -1002,6 +1060,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             Publicar en el Club
           </button>
         </form>
+
+        {fanClubModError && (
+          <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+            {fanClubModError}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {fanClubPosts.map((post) => (
@@ -1035,12 +1099,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2 border-t border-[#251116] text-[11px] text-[#9C8D80]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#251116] text-[11px] text-[#9C8D80]">
                 <span>{post.authorName}</span>
-                <span className="inline-flex items-center gap-1">
-                  <MessageSquare className="w-3 h-3 text-[#D4AF37]" />
-                  {post.repliesCount}
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1">
+                    <MessageSquare className="w-3 h-3 text-[#D4AF37]" />
+                    {post.repliesCount}
+                  </span>
+                  {onReportComment && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onReportComment(post.id, post.authorName, `${post.title}: ${post.body}`)
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[#3B161E] px-2 py-0.5 text-[10px] text-[#C9BFAF] hover:border-[#D4AF37] hover:text-[#D4AF37]"
+                      title="Denunciar comentario"
+                    >
+                      <Flag className="w-2.5 h-2.5" />
+                      <span>Denunciar comentario</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </article>
           ))}

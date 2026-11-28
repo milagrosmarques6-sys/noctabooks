@@ -1,6 +1,7 @@
 import React from 'react';
 import type { QuoteCardDesignConfig } from '../types';
 import {
+  DEFAULT_QUOTE_CARD_DESIGN,
   hexToRgba,
   QUOTE_CARD_DIMENSIONS,
   QUOTE_CARD_FONT_STACKS,
@@ -11,7 +12,7 @@ interface QuoteCardCanvasProps {
   novelTitle: string;
   chapterTitle: string;
   authorName: string;
-  design: QuoteCardDesignConfig;
+  design?: Partial<QuoteCardDesignConfig> | null;
   bakedExportBgUrl?: string | null;
   innerRef?: React.RefObject<HTMLDivElement | null>;
 }
@@ -21,10 +22,19 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
   novelTitle,
   chapterTitle,
   authorName,
-  design,
+  design: rawDesign,
   bakedExportBgUrl,
   innerRef,
 }) => {
+  const design: QuoteCardDesignConfig = {
+    ...DEFAULT_QUOTE_CARD_DESIGN,
+    ...(rawDesign && typeof rawDesign === 'object' ? rawDesign : {}),
+  };
+  const safeQuoteText = typeof quoteText === 'string' ? quoteText : '';
+  const safeNovelTitle = typeof novelTitle === 'string' && novelTitle.trim() ? novelTitle : 'Obra sin título';
+  const safeChapterTitle = typeof chapterTitle === 'string' ? chapterTitle : '';
+  const safeAuthorName = typeof authorName === 'string' && authorName.trim() ? authorName : 'Autor/a Noctabooks';
+
   const dims = QUOTE_CARD_DIMENSIONS[design.format] ?? QUOTE_CARD_DIMENSIONS['1:1'];
   const fontStack = QUOTE_CARD_FONT_STACKS[design.fontFamily]?.stack ?? 'Lora, Georgia, serif';
 
@@ -36,14 +46,15 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
         : 'center';
 
   const isHorizontal = design.format === '16:9';
-  const padY = isHorizontal ? Math.max(18, Math.round(design.padding * 0.72)) : design.padding;
-  const padX = design.padding;
+  const safePadding = Number.isFinite(design.padding) ? design.padding : 34;
+  const padY = isHorizontal ? Math.max(18, Math.round(safePadding * 0.72)) : safePadding;
+  const padX = safePadding;
 
   const frameBorderColor = hexToRgba(design.frameColor || '#D4AF37', 0.65);
   const frameSoftColor = hexToRgba(design.frameColor || '#D4AF37', 0.28);
 
   // Subtle safety font scaling only for extremely long quotes so text never collides with header/footer
-  const quoteLen = quoteText.trim().length;
+  const quoteLen = safeQuoteText.trim().length;
   const maxSafeFont =
     isHorizontal
       ? quoteLen > 380
@@ -56,7 +67,8 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
         : quoteLen > 360
           ? 18
           : 34;
-  const effectiveFontSize = Math.min(design.fontSize, maxSafeFont);
+  const rawFontSize = Number.isFinite(design.fontSize) ? design.fontSize : 21;
+  const effectiveFontSize = Math.min(rawFontSize, maxSafeFont);
 
   const rootBgStyle: React.CSSProperties = {
     width: `${dims.width}px`,
@@ -105,8 +117,8 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
               width: '100%',
               height: '100%',
               objectFit: 'cover',
-              objectPosition: `${design.imagePosX}% ${design.imagePosY}%`,
-              filter: `contrast(${design.imageContrast}%)`,
+              objectPosition: `${design.imagePosX ?? 50}% ${design.imagePosY ?? 50}%`,
+              filter: `contrast(${design.imageContrast ?? 100}%)`,
               display: 'block',
               pointerEvents: 'none',
               zIndex: 0,
@@ -116,7 +128,7 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
       )}
 
       {/* Darkening overlay for legible contrast */}
-      {design.backgroundType === 'image' && design.overlayOpacity > 0 && (
+      {design.backgroundType === 'image' && (design.overlayOpacity ?? 0) > 0 && (
         <div
           style={{
             position: 'absolute',
@@ -124,7 +136,7 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
             left: 0,
             right: 0,
             bottom: 0,
-            backgroundColor: `rgba(0, 0, 0, ${design.overlayOpacity})`,
+            backgroundColor: `rgba(0, 0, 0, ${design.overlayOpacity ?? 0})`,
             pointerEvents: 'none',
             zIndex: 1,
           }}
@@ -306,9 +318,9 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
                   margin: 0,
                   fontFamily: fontStack,
                   fontSize: `${effectiveFontSize}px`,
-                  lineHeight: design.lineHeight,
-                  letterSpacing: `${design.letterSpacing}em`,
-                  textAlign: design.textAlign,
+                  lineHeight: design.lineHeight ?? 1.65,
+                  letterSpacing: `${design.letterSpacing ?? 0}em`,
+                  textAlign: design.textAlign || 'center',
                   color: design.textColor || '#F5EFE6',
                   fontStyle:
                     design.fontFamily === 'lora' ||
@@ -320,7 +332,7 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
                   overflowWrap: 'break-word',
                 }}
               >
-                «{quoteText.trim() || 'Tu fragmento elegido aparecerá aquí'}»
+                «{safeQuoteText.trim() || 'Tu fragmento elegido aparecerá aquí'}»
               </p>
             </div>
 
@@ -349,9 +361,9 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {novelTitle}
+                  {safeNovelTitle}
                 </div>
-                {design.showChapter && chapterTitle && (
+                {design.showChapter && safeChapterTitle && (
                   <div
                     style={{
                       fontSize: '11px',
@@ -364,7 +376,7 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {chapterTitle}
+                    {safeChapterTitle}
                   </div>
                 )}
                 <div
@@ -379,7 +391,7 @@ export const QuoteCardCanvas: React.FC<QuoteCardCanvasProps> = ({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  Por {authorName}
+                  Por {safeAuthorName}
                 </div>
               </div>
 

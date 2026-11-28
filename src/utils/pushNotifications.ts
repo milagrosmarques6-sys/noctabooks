@@ -58,6 +58,41 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
+export type PushSubscribeReason =
+  | 'success'
+  | 'iframe_or_incognito'
+  | 'blocked_browser'
+  | 'unsupported'
+  | 'server_error';
+
+export const IFRAME_OR_INCOGNITO_PUSH_MESSAGE =
+  'Para activar las notificaciones en tu dispositivo, abrí Noctabooks desde el enlace público en Chrome/Safari (fuera de modo incógnito).';
+
+export function isInsidePreviewIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export async function detectLikelyIncognito(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  try {
+    if ('storage' in navigator && typeof navigator.storage.estimate === 'function') {
+      const estimate = await navigator.storage.estimate();
+      // Chrome/Edge Incognito caps temporary storage quota aggressively (< 400 MB)
+      if (typeof estimate.quota === 'number' && estimate.quota > 0 && estimate.quota < 400 * 1024 * 1024) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore storage estimate failure
+  }
+  return false;
+}
+
 export function isWebPushSupported(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -160,32 +195,81 @@ export async function subscribeToWebPush(userEmail?: string): Promise<{
   ok: boolean;
   message: string;
   subscribed: boolean;
+  reason?: PushSubscribeReason;
 }> {
+  const inIframe = isInsidePreviewIframe();
+  const likelyIncognito = await detectLikelyIncognito();
+
   if (typeof window === 'undefined' || !('Notification' in window)) {
+    if (inIframe || likelyIncognito) {
+      return {
+        ok: false,
+        subscribed: false,
+        reason: 'iframe_or_incognito',
+        message: IFRAME_OR_INCOGNITO_PUSH_MESSAGE,
+      };
+    }
     return {
       ok: false,
       subscribed: false,
-      message: 'Tu navegador no admite notificaciones web.',
+      reason: 'unsupported',
+      message: 'Tu navegador no admite notificaciones web nativas. Podés usar las alertas sonoras y visuales dentro de la app.',
     };
   }
 
-  let permission = Notification.permission;
+  let permission: NotificationPermission = Notification.permission;
+  const wasDefault = permission === 'default';
+  let autoDeniedQuickly = false;
+  let requestThrew = false;
+
   if (permission === 'default') {
-    permission = await Notification.requestPermission();
+    const startedAt = Date.now();
+    try {
+      const result = await Notification.requestPermission();
+      permission = result;
+      if (result !== 'granted' && Date.now() - startedAt < 140) {
+        // Browsers in incognito/private mode or sandboxed iframes auto-reject without UI prompt
+        autoDeniedQuickly = true;
+      }
+    } catch {
+      requestThrew = true;
+      permission = Notification.permission;
+    }
   }
+
   if (permission !== 'granted') {
+    if (inIframe || likelyIncognito || autoDeniedQuickly || requestThrew) {
+      return {
+        ok: false,
+        subscribed: false,
+        reason: 'iframe_or_incognito',
+        message: IFRAME_OR_INCOGNITO_PUSH_MESSAGE,
+      };
+    }
+
     return {
       ok: false,
       subscribed: false,
-      message:
-        'Permiso de notificaciones bloqueado. Habilitalo desde el candado de la barra de direcciones.',
+      reason: 'blocked_browser',
+      message: wasDefault
+        ? 'No se otorgó permiso para notificaciones. Si lo bloqueaste sin querer, podés habilitarlo desde el ícono junto a la dirección web.'
+        : 'Las notificaciones están bloqueadas en Chrome/navegador. Seguí los 3 pasos simples o activá las alertas dentro de la app.',
     };
   }
 
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (inIframe || likelyIncognito) {
+      return {
+        ok: false,
+        subscribed: false,
+        reason: 'iframe_or_incognito',
+        message: IFRAME_OR_INCOGNITO_PUSH_MESSAGE,
+      };
+    }
     return {
       ok: true,
       subscribed: true,
+      reason: 'success',
       message: 'Avisos locales activados en este navegador.',
     };
   }
@@ -197,6 +281,7 @@ export async function subscribeToWebPush(userEmail?: string): Promise<{
       return {
         ok: false,
         subscribed: false,
+        reason: 'server_error',
         message: 'No se pudo obtener la clave pública del servidor Push.',
       };
     }
@@ -206,7 +291,11 @@ export async function subscribeToWebPush(userEmail?: string): Promise<{
       return {
         ok: false,
         subscribed: false,
-        message: 'No se pudo inicializar el servicio sw-push.js en este navegador.',
+        reason: inIframe || likelyIncognito ? 'iframe_or_incognito' : 'server_error',
+        message:
+          inIframe || likelyIncognito
+            ? IFRAME_OR_INCOGNITO_PUSH_MESSAGE
+            : 'No se pudo inicializar el servicio sw-push.js en este navegador.',
       };
     }
 
@@ -232,6 +321,7 @@ export async function subscribeToWebPush(userEmail?: string): Promise<{
       return {
         ok: false,
         subscribed: false,
+        reason: 'server_error',
         message: 'No se pudo registrar la suscripción Push en el servidor.',
       };
     }
@@ -239,14 +329,23 @@ export async function subscribeToWebPush(userEmail?: string): Promise<{
     return {
       ok: true,
       subscribed: true,
+      reason: 'success',
       message: 'Web Push activo con sw-push.js. Recibirás avisos críticos incluso con la app cerrada.',
     };
   } catch {
+    if (inIframe || likelyIncognito) {
+      return {
+        ok: false,
+        subscribed: false,
+        reason: 'iframe_or_incognito',
+        message: IFRAME_OR_INCOGNITO_PUSH_MESSAGE,
+      };
+    }
     return {
       ok: false,
       subscribed: false,
-      message:
-        'No se pudo activar Web Push en esta vista (probá abrir la app en pestaña principal o instalarla como PWA).',
+      reason: 'iframe_or_incognito',
+      message: IFRAME_OR_INCOGNITO_PUSH_MESSAGE,
     };
   }
 }

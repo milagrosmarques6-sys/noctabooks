@@ -45,6 +45,7 @@ export const COLLECTIONS = {
   CREATOR_NOTIFICATIONS: 'creatorNotifications',
   USER_WORKSPACES: 'userWorkspaces',
   READING_STATES: 'readingStates',
+  HELP_MESSAGES: 'helpMessages',
 } as const;
 
 export enum OperationType {
@@ -140,6 +141,37 @@ export function stripUndefined<T>(value: T): T {
   return value;
 }
 
+export function sanitizeDocumentForFirestore<T extends Record<string, unknown>>(
+  collectionName: string,
+  data: T,
+): T {
+  let payload = stripUndefined(data);
+  if (collectionName === COLLECTIONS.NOVELS && payload && typeof payload === 'object') {
+    const rawChapters = (payload as Record<string, unknown>).chapters;
+    if (Array.isArray(rawChapters)) {
+      const serialized = JSON.stringify(payload);
+      // Cloud Firestore document hard limit is 1,048,576 bytes. Keep well under threshold (700 KB).
+      if (serialized.length > 700000) {
+        payload = {
+          ...payload,
+          chapters: rawChapters.map((c: any) => ({
+            id: c.id,
+            number: c.number,
+            title: c.title,
+            publishedAt: c.publishedAt,
+            wordCount: c.wordCount,
+            reads: c.reads,
+            soundtrack: c.soundtrack,
+            paragraphs: [], // Stored in client-side bundle for massive classic works to stay under 1MB limit
+            comments: c.comments || [],
+          })),
+        } as T;
+      }
+    }
+  }
+  return payload;
+}
+
 export async function saveDocToFirestore<T extends Record<string, unknown>>(
   collectionName: string,
   docId: string,
@@ -147,7 +179,8 @@ export async function saveDocToFirestore<T extends Record<string, unknown>>(
 ): Promise<void> {
   const path = `${collectionName}/${docId}`;
   try {
-    await setDoc(doc(db, collectionName, docId), stripUndefined(data), { merge: true });
+    const payload = sanitizeDocumentForFirestore(collectionName, data);
+    await setDoc(doc(db, collectionName, docId), payload, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -160,7 +193,8 @@ export async function updateDocInFirestore(
 ): Promise<void> {
   const path = `${collectionName}/${docId}`;
   try {
-    await updateDoc(doc(db, collectionName, docId), stripUndefined(data));
+    const payload = sanitizeDocumentForFirestore(collectionName, data);
+    await updateDoc(doc(db, collectionName, docId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

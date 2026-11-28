@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Flag, X } from 'lucide-react';
 
 interface ReportModalProps {
-  targetType: 'chapter' | 'profile';
+  targetType: 'chapter' | 'profile' | 'comment';
   targetId: string;
   targetTitle: string;
   reporterEmail?: string;
@@ -18,6 +18,15 @@ const REPORT_REASONS = [
   'Contenido sin etiqueta +18 correspondiente',
 ];
 
+const COMMENT_REPORT_REASONS = [
+  'Sexo explícito o contenido sexual gráfico en comentario',
+  'Discriminación, racismo, homofobia, insultos, acoso u odio',
+  'Spam, estafas o enlaces promocionales no deseados',
+  'Spoiler malintencionado sin aviso o etiqueta',
+  'Infracción grave de Tolerancia Cero (zoofilia, incesto, abuso infantil)',
+  'Suplantación o divulgación de datos privados',
+];
+
 export const ReportModal: React.FC<ReportModalProps> = ({
   targetType,
   targetId,
@@ -26,7 +35,8 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   onClose,
   onSubmitted,
 }) => {
-  const [selectedReason, setSelectedReason] = useState(REPORT_REASONS[0]);
+  const reasons = targetType === 'comment' ? COMMENT_REPORT_REASONS : REPORT_REASONS;
+  const [selectedReason, setSelectedReason] = useState(reasons[0]);
   const [details, setDetails] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -66,7 +76,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
           <div className="flex items-center gap-2 text-[#D4AF37]">
             <Flag className="w-5 h-5" />
             <h3 className="font-display text-2xl font-semibold text-[#F5EFE6]">
-              Denuncia y Copyright
+              {targetType === 'comment' ? 'Denunciar Comentario' : 'Denuncia y Copyright'}
             </h3>
           </div>
           <button
@@ -84,7 +94,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-2">
-            {REPORT_REASONS.map((r) => (
+            {reasons.map((r) => (
               <label
                 key={r}
                 className={`flex items-start gap-3 rounded-xl border p-3 text-xs cursor-pointer transition-colors ${
@@ -108,6 +118,12 @@ export const ReportModal: React.FC<ReportModalProps> = ({
           {isCopyrightReason && targetType === 'chapter' && (
             <div className="rounded-xl border border-[#D4AF37]/40 bg-[#5C1624]/25 p-3 text-[11px] text-[#E3D8CA]">
               Al enviar una denuncia por infracción de copyright o plagio, la obra quedará oculta preventivamente del catálogo hasta que el/la Creador/a de Noctabooks la revise.
+            </div>
+          )}
+
+          {targetType === 'comment' && (
+            <div className="rounded-xl border border-[#D4AF37]/35 bg-[#5C1624]/25 p-3 text-[11px] text-[#E3D8CA]">
+              Tu denuncia llegará al instante al Panel de Administración para proteger la convivencia y aplicar sanciones si corresponde.
             </div>
           )}
 

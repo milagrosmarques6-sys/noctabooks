@@ -1,7 +1,20 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, MessageSquareQuote, ShieldAlert, Sparkles, Star, X } from 'lucide-react';
+import {
+  Eye,
+  EyeOff,
+  Flag,
+  MessageSquareQuote,
+  ShieldAlert,
+  Sparkles,
+  Star,
+  X,
+} from 'lucide-react';
 import { BOOK_VIBES_OPTIONS } from '../data/seedData';
 import type { BookReview, Novel } from '../types';
+import {
+  COMMENT_MODERATION_REMINDER,
+  moderateCommentText,
+} from '../utils/commentModeration';
 
 interface BookReviewsModalProps {
   novel: Novel;
@@ -9,6 +22,8 @@ interface BookReviewsModalProps {
   readerName: string;
   onClose: () => void;
   onAddReview: (review: Omit<BookReview, 'id' | 'createdAt'>) => void;
+  onReportComment?: (reviewId: string, authorName: string, excerpt: string) => void;
+  onAccountSuspended?: (law: string, reason: string) => void;
 }
 
 export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
@@ -17,6 +32,8 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
   readerName,
   onClose,
   onAddReview,
+  onReportComment,
+  onAccountSuspended,
 }) => {
   const [rating, setRating] = useState(4.8);
   const [selectedVibes, setSelectedVibes] = useState<string[]>(['Slow Burn']);
@@ -24,6 +41,7 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
   const [containsSpoilers, setContainsSpoilers] = useState(false);
   const [revealedIds, setRevealedIds] = useState<string[]>([]);
   const [submittedNotice, setSubmittedNotice] = useState(false);
+  const [moderationError, setModerationError] = useState<string | null>(null);
 
   const novelReviews = reviews.filter((r) => r.novelId === novel.id);
 
@@ -41,7 +59,21 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setModerationError(null);
     if (!comment.trim() && selectedVibes.length === 0) return;
+
+    if (comment.trim()) {
+      const check = moderateCommentText(comment, {
+        isMarkedSpoiler: containsSpoilers,
+      });
+      if (!check.allowed) {
+        setModerationError(check.reason);
+        if (check.severity === 'zero_tolerance' && onAccountSuspended) {
+          onAccountSuspended(check.violatedLaw, check.reason);
+        }
+        return;
+      }
+    }
 
     onAddReview({
       novelId: novel.id,
@@ -146,6 +178,10 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
               </div>
             </div>
 
+            <p className="rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-[11px] leading-relaxed text-[#C9BFAF]">
+              {COMMENT_MODERATION_REMINDER}
+            </p>
+
             <div>
               <label className="block text-xs text-[#C9BFAF] mb-1.5">
                 Tu reseña rápida
@@ -153,11 +189,20 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
               <textarea
                 rows={3}
                 value={comment}
-                onChange={(e) => setComment(e.target.value)}
+                onChange={(e) => {
+                  setComment(e.target.value);
+                  if (moderationError) setModerationError(null);
+                }}
                 placeholder="¿Qué te hizo sentir esta historia? Podés escribir sin spoilers o activar el aviso automático abajo..."
                 className="w-full rounded-xl border border-[#3B161E] bg-[#0B090A] p-3 text-xs leading-relaxed text-[#F5EFE6] placeholder-[#7B6D64] focus:border-[#D4AF37] focus:outline-none"
               />
             </div>
+
+            {moderationError && (
+              <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                {moderationError}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-[#E3D8CA]">
@@ -221,6 +266,17 @@ export const BookReviewsModal: React.FC<BookReviewsModalProps> = ({
                           </span>
                         )}
                         <span>{rev.createdAt}</span>
+                        {onReportComment && (
+                          <button
+                            type="button"
+                            onClick={() => onReportComment(rev.id, rev.authorName, rev.comment)}
+                            className="inline-flex items-center gap-1 rounded border border-[#3B161E] px-2 py-0.5 text-[10px] font-sans text-[#C9BFAF] hover:border-[#D4AF37] hover:text-[#D4AF37]"
+                            title="Denunciar comentario"
+                          >
+                            <Flag className="w-2.5 h-2.5" />
+                            <span>Denunciar comentario</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 
