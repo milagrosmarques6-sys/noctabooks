@@ -83,6 +83,22 @@ import {
   syncPushSubscriptionEmail,
 } from './utils/pushNotifications';
 import {
+  clearCloudCollections,
+  COLLECTIONS,
+  deleteDocFromFirestore,
+  emailToDocId,
+  type PlatformDocData,
+  saveDocToFirestore,
+  saveUserNotifications,
+  saveUserWorkspace,
+  setFirestoreErrorSessionEmail,
+  subscribeToCollection,
+  subscribeToDocument,
+  testFirestoreConnection,
+  updateDocInFirestore,
+  type UserWorkspaceDoc,
+} from './utils/firestoreSync';
+import {
   getSuspendedRecordLocal,
   loadOfflineState,
   markSuspendedLocal,
@@ -101,7 +117,8 @@ const PRIMARY_CREATOR_EMAILS = new Set([
   'milagrosmarques6@gmail.com',
   'noctabooks160@gmail.com',
 ]);
-const LEGACY_FAKE_NOTIFICATION_IDS = new Set(['not_1', 'not_2', 'not_3']);
+const SESSION_EMAIL_KEY = 'noctabooks_session_email_v3';
+const MY_REACTIONS_STORAGE_KEY = 'noctabooks_my_chapter_reactions_v1';
 
 function isCreatorEmailMatch(
   email?: string | null,
@@ -119,26 +136,6 @@ const DEFAULT_NOTIFICATION_PREFERENCES = {
   newChapters: true,
   commentsOnOwnWorks: true,
   systemAlerts: true,
-};
-
-const DEFAULT_USER: UserAccount = {
-  id: 'usr_creator_evelin',
-  name: 'Evelin Cazanda',
-  email: DEFAULT_CREATOR_EMAIL,
-  dob: '1995-05-12',
-  acceptedLaws: true,
-  acceptedCopyrightDeclaration: true,
-  isFounder: true,
-  isCreator: true,
-  hasAdminDelegation: true,
-  hasPlus: true,
-  bio: 'Creador/a y Administrador/a de Noctabooks. Curador/a del catálogo nocturno y responsable de la comunidad literaria.',
-  role: 'Creador/a de Noctabooks',
-  createdAt: '2026-01-01T10:00:00.000Z',
-  themePreference: 'obsidiana',
-  notificationPreferences: DEFAULT_NOTIFICATION_PREFERENCES,
-  referralCode: 'NOCTA-EVELIN01',
-  referredEmails: [],
 };
 
 const GUEST_USER: UserAccount = {
@@ -163,10 +160,20 @@ const GUEST_USER: UserAccount = {
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('inicio');
+  const [sessionEmail, setSessionEmail] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = window.localStorage.getItem(SESSION_EMAIL_KEY);
+      return saved && saved.includes('@') ? saved.trim().toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  });
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [user, setUser] = useState<UserAccount>(GUEST_USER);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [suspendedInfo, setSuspendedInfo] = useState<{ law: string; reason: string } | null>(null);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
 
   const [novels, setNovels] = useState<Novel[]>(INITIAL_NOVELS);
   const [founders, setFounders] = useState<FounderAuthor[]>(FOUNDER_AUTHORS);
@@ -209,452 +216,397 @@ export default function App() {
   } | null>(null);
 
   const [hydrated, setHydrated] = useState(false);
+  const platformLoadedRef = React.useRef(false);
+  const launchCleanedRef = React.useRef(false);
+  const seededInitialNovelsRef = React.useRef(false);
+  const isRemoteWorkspaceUpdateRef = React.useRef(false);
+  const workspaceLoadedForEmailRef = React.useRef<string | null>(null);
+  const initialListSlugCheckedRef = React.useRef(false);
 
-  // Hydrate offline IndexedDB/LocalStorage state
+  // Boot Firestore connection test + offline-only device state (downloaded books + URL query flags)
   useEffect(() => {
     let active = true;
-    async function hydrate() {
-      const [
-        savedAuth,
-        savedUser,
-        savedNovels,
-        savedFounders,
-        savedLibrary,
-        savedProject,
-        savedSchedule,
-        savedHighlights,
-        savedDownloaded,
-        savedProgress,
-        savedAwards,
-        savedFanClub,
-        savedNotifications,
-        savedCreatorNotifs,
-        savedCreatorEmail,
-        savedUsersDir,
-        savedFounderCodes,
-        savedReports,
-        savedPlatformConfig,
-        savedReviews,
-        savedStreak,
-        savedBookmarks,
-        savedPrivateNotes,
-        savedReactions,
-        savedReadingLists,
-        savedUserNotifsMap,
-        alreadyCleanedLaunch,
-        pendingSwPushes,
-        explicitLoggedOut,
-        explicitAuthSessionV2,
-      ] = await Promise.all([
-        loadOfflineState<boolean | null>('is_authenticated_v1', null),
-        loadOfflineState<UserAccount | null>('user_v2', null),
-        loadOfflineState<Novel[]>('novels', INITIAL_NOVELS),
-        loadOfflineState<FounderAuthor[]>('founders_list', FOUNDER_AUTHORS),
-        loadOfflineState<LibraryEntry[]>('library', INITIAL_LIBRARY),
-        loadOfflineState<WritingProject>('writing_project', INITIAL_WRITING_PROJECT),
-        loadOfflineState<ScheduledRelease[]>('schedule', INITIAL_SCHEDULE),
-        loadOfflineState<TextHighlight[]>('highlights', []),
-        loadOfflineState<string[]>('downloaded_ids', []),
-        loadOfflineState<Record<string, number>>('reading_progress', {}),
-        loadOfflineState<AwardCategory[]>('awards_v2', INITIAL_AWARDS),
-        loadOfflineState<FanClubPost[]>('fan_club', INITIAL_FAN_CLUB_POSTS),
-        loadOfflineState<AppNotification[]>('notifications', INITIAL_NOTIFICATIONS),
-        loadOfflineState<AppNotification[]>('creator_notifications', INITIAL_NOTIFICATIONS),
-        loadOfflineState<string>('creator_email', DEFAULT_CREATOR_EMAIL),
-        loadOfflineState<UserAccount[]>('users_directory', INITIAL_USERS_DIRECTORY),
-        loadOfflineState<FounderCode[]>('founder_codes', INITIAL_FOUNDER_CODES),
-        loadOfflineState<ModerationReport[]>('moderation_reports_v2', INITIAL_REPORTS),
-        loadOfflineState<PlatformConfig>('platform_config', INITIAL_PLATFORM_CONFIG),
-        loadOfflineState<BookReview[]>('book_reviews_v1', INITIAL_REVIEWS),
-        loadOfflineState<ReadingStreakState>('reading_streak_v1', INITIAL_READING_STREAK),
-        loadOfflineState<Record<string, ReadingBookmark>>('reading_bookmarks_v1', {}),
-        loadOfflineState<Record<string, string>>('private_novel_notes_v1', {}),
-        loadOfflineState<ChapterReactionsMap>('chapter_reactions_v1', INITIAL_CHAPTER_REACTIONS),
-        loadOfflineState<ReadingList[]>('reading_lists_v1', INITIAL_READING_LISTS),
-        loadOfflineState<Record<string, AppNotification[]>>('user_notifications_map_v1', {}),
-        loadOfflineState<boolean>('launch_cleanup_v1', false),
-        loadOfflineState<SwPushNotificationRecord[]>(PENDING_SW_PUSH_KEY, []),
-        loadOfflineState<boolean>('explicit_logged_out_v1', false),
-        loadOfflineState<boolean>('explicit_auth_session_v2', false),
-      ]);
-
+    testFirestoreConnection().then((res) => {
       if (!active) return;
-
-      const LEGACY_SEED_USER_IDS = new Set(['usr_fundadora_1', 'usr_isolde', 'usr_lucia']);
-      const LEGACY_FAKE_REFERRALS = new Set([
-        'valeria@noctabooks.app',
-        'isolde@noctabooks.app',
-        'clara@noctabooks.app',
-      ]);
-
-      const normalizedCreator = (savedCreatorEmail || DEFAULT_CREATOR_EMAIL).trim().toLowerCase();
-      const hasSavedRealUser = Boolean(
-        explicitAuthSessionV2 &&
-          !explicitLoggedOut &&
-          savedAuth &&
-          savedUser?.email &&
-          savedUser.acceptedLaws,
-      );
-      const effectiveSavedUser: UserAccount = hasSavedRealUser
-        ? (savedUser as UserAccount)
-        : GUEST_USER;
-      const authenticated = hasSavedRealUser;
-
-      if (authenticated && effectiveSavedUser.email) {
-        const susp = getSuspendedRecordLocal(effectiveSavedUser.email);
-        if (susp) {
-          setSuspendedInfo(susp);
-        }
+      if (!res.ok && res.error && !res.error.includes('Missing or insufficient permissions')) {
+        setFirestoreError(res.error);
       }
+    });
 
-      const rawDir = !alreadyCleanedLaunch
-        ? savedUsersDir.filter((u) => !LEGACY_SEED_USER_IDS.has(u.id))
-        : savedUsersDir;
-
-      const mappedDirectory = rawDir.map((u) => {
-        const seedU = INITIAL_USERS_DIRECTORY.find(
-          (su) => su.email.toLowerCase() === u.email.toLowerCase(),
-        );
-        const filteredRefs = (u.referredEmails ?? seedU?.referredEmails ?? []).filter(
-          (em) => alreadyCleanedLaunch || !LEGACY_FAKE_REFERRALS.has(em.toLowerCase()),
-        );
-        const normalizedRole =
-          u.role === 'Creadora de Noctabooks'
-            ? 'Creador/a de Noctabooks'
-            : u.role === 'Lectora y Escritora'
-              ? 'Lector/a y Escritor/a'
-              : u.role;
-        const isCreatorAccount = isCreatorEmailMatch(u.email, normalizedCreator);
-        return {
-          ...u,
-          role: isCreatorAccount ? 'Creador/a de Noctabooks' : normalizedRole,
-          isCreator: isCreatorAccount,
-          isFounder: isCreatorAccount || u.isFounder,
-          hasPlus: isCreatorAccount || u.hasPlus,
-          hasAdminDelegation: isCreatorAccount || Boolean(u.hasAdminDelegation),
-          referralCode: u.referralCode || seedU?.referralCode || generateReferralCode(u.name),
-          referredEmails: filteredRefs,
-        };
-      });
-
-      // Ensure unique emails and unique React keys (id) in usersDirectory
-      const seenEmails = new Set<string>();
-      const seenIds = new Set<string>();
-      const syncedDirectory: UserAccount[] = [];
-      for (const u of mappedDirectory) {
-        const emailKey = u.email.trim().toLowerCase();
-        if (emailKey && seenEmails.has(emailKey)) continue;
-        if (emailKey) seenEmails.add(emailKey);
-        let safeId = u.id;
-        if (!safeId || seenIds.has(safeId)) {
-          safeId = `usr_${emailKey.replace(/[^a-z0-9]/g, '_').slice(0, 18)}_${syncedDirectory.length}`;
-        }
-        seenIds.add(safeId);
-        syncedDirectory.push(safeId === u.id ? u : { ...u, id: safeId });
-      }
-
-      if (!seenEmails.has(DEFAULT_USER.email.toLowerCase())) {
-        syncedDirectory.unshift({
-          ...DEFAULT_USER,
-          id: seenIds.has(DEFAULT_USER.id) ? `usr_creator_${Date.now()}` : DEFAULT_USER.id,
-        });
-      }
-
-      let syncedUser: UserAccount = GUEST_USER;
-      if (authenticated) {
-        const dirMatch = syncedDirectory.find(
-          (u) => u.email.toLowerCase() === effectiveSavedUser.email.toLowerCase(),
-        );
-        const cleanedUserRefs = (effectiveSavedUser.referredEmails ?? []).filter(
-          (em) => alreadyCleanedLaunch || !LEGACY_FAKE_REFERRALS.has(em.toLowerCase()),
-        );
-        const isCreatorMatch = isCreatorEmailMatch(effectiveSavedUser.email, normalizedCreator);
-        const normalizedUserRole =
-          effectiveSavedUser.role === 'Creadadora de Noctabooks'
-            ? 'Lector/a y Escritor/a'
-            : effectiveSavedUser.role === 'Lectora y Escritora'
-              ? 'Lector/a y Escritor/a'
-              : effectiveSavedUser.role;
-        const baseUser: UserAccount = {
-          ...effectiveSavedUser,
-          role: normalizedUserRole,
-          referralCode:
-            effectiveSavedUser.referralCode || generateReferralCode(effectiveSavedUser.name),
-          referredEmails: cleanedUserRefs,
-          hasAdminDelegation:
-            dirMatch?.hasAdminDelegation ?? effectiveSavedUser.hasAdminDelegation ?? false,
-        };
-        syncedUser = isCreatorMatch
-          ? {
-              ...baseUser,
-              role: 'Creador/a de Noctabooks',
-              isCreator: true,
-              isFounder: true,
-              hasPlus: true,
-              hasAdminDelegation: true,
-              referralCode: baseUser.referralCode || 'NOCTA-EVELIN01',
-            }
-          : {
-              ...baseUser,
-              role:
-                baseUser.role === 'Creador/a de Noctabooks'
-                  ? 'Lector/a y Escritor/a'
-                  : baseUser.role,
-              isCreator: false,
-            };
-      }
-
-      const filteredSeedNovels = !alreadyCleanedLaunch
-        ? savedNovels
-            .filter(
-              (n) =>
-                n.id !== 'novel_corona' &&
-                !n.title.toLowerCase().includes('viuda negra'),
-            )
-            .map((n) => {
-              if (n.id !== 'novel_cenizas') return n;
-              const seedExample = INITIAL_NOVELS[0];
-              return seedExample
-                ? {
-                    ...seedExample,
-                    chapters: seedExample.chapters.slice(0, 1),
-                    rating: 0,
-                    readsCount: 0,
-                  }
-                : n;
-            })
-        : savedNovels;
-
-      const enrichedNovels = filteredSeedNovels.map((n) => {
-        const seedNovel = INITIAL_NOVELS.find((sn) => sn.id === n.id);
-        const isGenericSeedCover =
-          n.id === 'novel_cenizas' &&
-          Boolean(n.coverUrl?.includes('photo-1636572644856-219441002f7f'));
-        const safeCoverUrl =
-          isGenericSeedCover && seedNovel
-            ? seedNovel.coverUrl
-            : resolveSafeCoverUrl(n.coverUrl, n.title, n.authorName, n.category);
-        const safeCharacters = (n.characters ?? []).map((ch) => {
-          const seedChar = seedNovel?.characters.find((sc) => sc.id === ch.id);
-          const isOldGenericCharPortrait =
-            (ch.id === 'char_dante' && ch.portraitUrl?.includes('photo-1506794778202')) ||
-            (ch.id === 'char_camila' && ch.portraitUrl?.includes('photo-1531746020798'));
-          const resolvedFrontal =
-            isOldGenericCharPortrait && seedChar
-              ? seedChar.portraitUrl
-              : resolveSafePortraitUrl(ch.portraitUrl, ch.attributes, 'frontal');
-          return {
-            ...ch,
-            portraitUrl: resolvedFrontal,
-            profilePortraitUrl: ch.profilePortraitUrl
-              ? resolveSafePortraitUrl(ch.profilePortraitUrl, ch.attributes, 'perfil')
-              : ch.profilePortraitUrl,
-          };
-        });
-        return {
-          ...n,
-          coverUrl: safeCoverUrl,
-          characters: safeCharacters,
-          tropes: n.tropes && n.tropes.length > 0 ? n.tropes : seedNovel?.tropes,
-          triggerWarnings:
-            n.triggerWarnings && n.triggerWarnings.length > 0
-              ? n.triggerWarnings
-              : seedNovel?.triggerWarnings,
-          sceneDivider: n.sceneDivider ?? seedNovel?.sceneDivider,
-          glossary: n.glossary && n.glossary.length > 0 ? n.glossary : seedNovel?.glossary,
-          chapters: n.chapters.map((ch) => {
-            const seedCh = seedNovel?.chapters.find((sc) => sc.id === ch.id);
-            if (!seedCh) return ch;
-            const existingIds = new Set(ch.comments.map((c) => c.id));
-            const missingSeedComments = seedCh.comments.filter((sc) => !existingIds.has(sc.id));
-            return {
-              ...ch,
-              soundtrack: ch.soundtrack ?? seedCh.soundtrack,
-              comments:
-                missingSeedComments.length > 0
-                  ? [...ch.comments, ...missingSeedComments]
-                  : ch.comments,
-            };
-          }),
-        };
-      });
-
-      const LEGACY_FOUNDER_IDS = new Set(['auth_valeria', 'auth_isolde', 'auth_clara']);
-      const LEGACY_LIBRARY_IDS = new Set(['lib_1', 'lib_2', 'lib_3', 'lib_4']);
-      const LEGACY_SCHEDULE_IDS = new Set(['sch_1', 'sch_2']);
-      const LEGACY_CODE_IDS = new Set(['fc_code_1', 'fc_code_2']);
-      const LEGACY_REPORT_IDS = new Set(['rep_seed_1', 'rep_seed_2']);
-      const LEGACY_FANCLUB_IDS = new Set(['fc_1', 'fc_2', 'fc_3']);
-      const LEGACY_REVIEW_IDS = new Set(['rev_1', 'rev_2', 'rev_3']);
-      const LEGACY_LIST_IDS = new Set(['list_3am', 'list_villanos', 'list_pagina1']);
-      const LEGACY_AWARD_CAT_IDS = new Set(['cat_dark_2026', 'cat_fantasia_2026', 'cat_misterio_2026']);
-
-      const cleanFounders = !alreadyCleanedLaunch
-        ? savedFounders.filter((f) => !LEGACY_FOUNDER_IDS.has(f.id))
-        : savedFounders;
-      const cleanLibrary = (!alreadyCleanedLaunch
-        ? savedLibrary.filter((l) => !LEGACY_LIBRARY_IDS.has(l.id))
-        : savedLibrary
-      ).map((l) =>
-        l.coverUrl && isPollinationsOrBrokenUrl(l.coverUrl)
-          ? { ...l, coverUrl: getUnsplashBookCoverUrl(l.title) }
-          : l,
-      );
-      const cleanSchedule = !alreadyCleanedLaunch
-        ? savedSchedule.filter((s) => !LEGACY_SCHEDULE_IDS.has(s.id))
-        : savedSchedule;
-      const cleanCodes = !alreadyCleanedLaunch
-        ? savedFounderCodes.filter((c) => !LEGACY_CODE_IDS.has(c.id))
-        : savedFounderCodes;
-      const cleanReports = !alreadyCleanedLaunch
-        ? savedReports.filter((r) => !LEGACY_REPORT_IDS.has(r.id))
-        : savedReports;
-      const cleanFanClub = !alreadyCleanedLaunch
-        ? savedFanClub.filter((p) => !LEGACY_FANCLUB_IDS.has(p.id))
-        : savedFanClub;
-      const cleanReviews = !alreadyCleanedLaunch
-        ? savedReviews.filter((r) => !LEGACY_REVIEW_IDS.has(r.id))
-        : savedReviews;
-      const cleanReadingLists = !alreadyCleanedLaunch
-        ? savedReadingLists.filter((l) => !LEGACY_LIST_IDS.has(l.id))
-        : savedReadingLists;
-      const cleanAwards = !alreadyCleanedLaunch
-        ? savedAwards.filter((cat) => !LEGACY_AWARD_CAT_IDS.has(cat.id))
-        : savedAwards;
-      const cleanStreak =
-        !alreadyCleanedLaunch &&
-        savedStreak.consecutiveNights === 12 &&
-        savedStreak.totalReadingMinutes === 420
-          ? INITIAL_READING_STREAK
-          : savedStreak;
-      const cleanDownloaded = !alreadyCleanedLaunch
-        ? savedDownloaded.filter((id) => id !== 'novel_corona' && id !== 'novel_cenizas')
-        : savedDownloaded;
-      const cleanProgress = !alreadyCleanedLaunch
-        ? Object.fromEntries(
-            Object.entries(savedProgress).filter(
-              ([id]) => id !== 'novel_corona' && id !== 'novel_cenizas',
-            ),
-          )
-        : savedProgress;
-      const cleanReactions = !alreadyCleanedLaunch
-        ? Object.fromEntries(
-            Object.entries(savedReactions).filter(
-              ([chId]) => !['cenizas_cap_1', 'cenizas_cap_2', 'corona_cap_1'].includes(chId),
-            ),
-          )
-        : savedReactions;
-      const cleanProject =
-        !alreadyCleanedLaunch && savedProject.title === 'Heredera de las Sombras'
-          ? INITIAL_WRITING_PROJECT
-          : {
-              ...savedProject,
-              tropes: savedProject.tropes ?? INITIAL_WRITING_PROJECT.tropes,
-              triggerWarnings: savedProject.triggerWarnings ?? INITIAL_WRITING_PROJECT.triggerWarnings,
-              sceneDivider: savedProject.sceneDivider ?? INITIAL_WRITING_PROJECT.sceneDivider,
-            };
-
-      if (!alreadyCleanedLaunch) {
-        saveOfflineState('launch_cleanup_v1', true);
-      }
-
-      setIsAuthenticated(authenticated);
-      setUser(syncedUser);
-      setNovels(enrichedNovels);
-      setFounders(cleanFounders);
-      setLibrary(cleanLibrary);
-      setWritingProject(cleanProject);
-      setSchedule(cleanSchedule);
-      setHighlights(savedHighlights);
-      setDownloadedNovelIds(cleanDownloaded);
-      setReadingProgress(cleanProgress);
-      setAwards(cleanAwards);
-      setFanClubPosts(cleanFanClub);
-      const cleanedLegacyNotifications = savedNotifications.filter(
-        (n) => !LEGACY_FAKE_NOTIFICATION_IDS.has(n.id),
-      );
-      const cleanedCreatorNotifications = savedCreatorNotifs.filter(
-        (n) => !LEGACY_FAKE_NOTIFICATION_IDS.has(n.id),
-      );
-      const cleanedUserNotifsMap: Record<string, AppNotification[]> = {};
-      for (const [emailKey, items] of Object.entries(savedUserNotifsMap || {})) {
-        if (Array.isArray(items)) {
-          cleanedUserNotifsMap[emailKey.toLowerCase()] = items.filter(
-            (n) => !LEGACY_FAKE_NOTIFICATION_IDS.has(n.id),
-          );
-        }
-      }
-      if (authenticated && syncedUser.email) {
-        const key = syncedUser.email.toLowerCase();
-        if (!cleanedUserNotifsMap[key] && cleanedLegacyNotifications.length > 0) {
-          cleanedUserNotifsMap[key] = cleanedLegacyNotifications;
-        }
-      }
-
-      if (Array.isArray(pendingSwPushes) && pendingSwPushes.length > 0) {
-        const fallbackKey = authenticated && syncedUser.email ? syncedUser.email.toLowerCase() : '';
-        for (const swNotif of pendingSwPushes) {
-          if (!swNotif || !swNotif.title) continue;
-          const targetKey = (swNotif.targetEmail || fallbackKey).trim().toLowerCase();
-          if (!targetKey) continue;
-          const existingList = cleanedUserNotifsMap[targetKey] ?? [];
-          const alreadyPresent = existingList.some(
-            (n) =>
-              n.id === swNotif.id ||
-              (n.title === swNotif.title && n.detail === swNotif.detail),
-          );
-          if (!alreadyPresent) {
-            cleanedUserNotifsMap[targetKey] = [
-              {
-                id: swNotif.id,
-                type: swNotif.type || 'chapter',
-                title: swNotif.title,
-                detail: swNotif.detail,
-                timeAgo: swNotif.timeAgo || 'Recién',
-                read: false,
-              },
-              ...existingList,
-            ];
-          }
-        }
-        saveOfflineState(PENDING_SW_PUSH_KEY, []);
-      }
-
-      setUserNotificationsMap(cleanedUserNotifsMap);
-      setCreatorNotifications(cleanedCreatorNotifications);
-      setCreatorEmail(normalizedCreator);
-      setUsersDirectory(syncedDirectory);
-      setFounderCodes(cleanCodes);
-      setReports(cleanReports);
-      setPlatformConfig(savedPlatformConfig);
-      setReviews(cleanReviews);
-      setReadingStreak(cleanStreak);
-      setBookmarks(savedBookmarks);
-      setPrivateNotes(savedPrivateNotes);
-      setChapterReactions(cleanReactions);
-      setReadingLists(cleanReadingLists);
+    Promise.all([
+      loadOfflineState<string[]>('downloaded_ids', []),
+      loadOfflineState<SwPushNotificationRecord[]>(PENDING_SW_PUSH_KEY, []),
+    ]).then(([savedDownloaded]) => {
+      if (!active) return;
+      setDownloadedNovelIds(savedDownloaded);
 
       const urlParams = new URLSearchParams(window.location.search);
-      const listSlug = urlParams.get('lista');
-      if (listSlug) {
-        const foundList = cleanReadingLists.find((l) => l.shareSlug === listSlug && l.isPublic);
-        if (foundList) setSharedListTarget(foundList);
-      }
       const refParam = urlParams.get('ref');
       if (refParam && refParam.trim()) {
         setShowAuthModal(true);
       }
-      if (urlParams.get('notif') === '1' && authenticated) {
+      if (urlParams.get('notif') === '1' && sessionEmail) {
         setShowNotifications(true);
       }
-
       setHydrated(true);
-    }
-    hydrate();
+    });
+
     return () => {
       active = false;
     };
-  }, []);
+  }, [sessionEmail]);
+
+  // Real-time Firestore onSnapshot subscriptions for shared collections across all devices
+  useEffect(() => {
+    const onPermErr = (msg: string) => {
+      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
+        setFirestoreError(
+          'Firestore rechazó la lectura/escritura por reglas de seguridad. Revisá las reglas de Firestore en tu proyecto "noctaboos".',
+        );
+      }
+    };
+
+    const unsubPlatform = subscribeToDocument<PlatformDocData>(
+      COLLECTIONS.PLATFORM,
+      'config',
+      (data) => {
+        platformLoadedRef.current = true;
+        if (data) {
+          launchCleanedRef.current = Boolean(data.launchCleaned);
+          if (data.config) setPlatformConfig(data.config);
+          if (data.creatorEmail) setCreatorEmail(data.creatorEmail.trim().toLowerCase());
+        } else {
+          saveDocToFirestore(COLLECTIONS.PLATFORM, 'config', {
+            config: INITIAL_PLATFORM_CONFIG,
+            creatorEmail: DEFAULT_CREATOR_EMAIL,
+            launchCleaned: false,
+          }).catch(() => {});
+        }
+      },
+      onPermErr,
+    );
+
+    const unsubNovels = subscribeToCollection<Novel>(
+      COLLECTIONS.NOVELS,
+      (items, empty) => {
+        if (empty && !launchCleanedRef.current && !seededInitialNovelsRef.current) {
+          seededInitialNovelsRef.current = true;
+          INITIAL_NOVELS.forEach((n) => {
+            saveDocToFirestore(COLLECTIONS.NOVELS, n.id, n as unknown as Record<string, unknown>).catch(
+              () => {},
+            );
+          });
+          setNovels(INITIAL_NOVELS);
+          return;
+        }
+        const normalized = items
+          .map((n) => ({
+            ...n,
+            coverUrl: resolveSafeCoverUrl(n.coverUrl, n.title, n.authorName, n.category),
+            characters: (n.characters ?? []).map((ch) => ({
+              ...ch,
+              portraitUrl: resolveSafePortraitUrl(ch.portraitUrl, ch.attributes, 'frontal'),
+              profilePortraitUrl: ch.profilePortraitUrl
+                ? resolveSafePortraitUrl(ch.profilePortraitUrl, ch.attributes, 'perfil')
+                : ch.profilePortraitUrl,
+            })),
+            relations: n.relations ?? [],
+            chapters: n.chapters ?? [],
+          }))
+          .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+
+        setNovels(normalized);
+        setReaderTarget((prev) => {
+          if (!prev) return prev;
+          const updated = normalized.find((n) => n.id === prev.novel.id);
+          return updated ? { ...prev, novel: updated } : prev;
+        });
+      },
+      onPermErr,
+    );
+
+    const unsubLiveRooms = subscribeToCollection<LiveRoom>(
+      COLLECTIONS.LIVE_ROOMS,
+      (items) => {
+        const activeRooms = items
+          .filter((r) => r.status !== 'Finalizada')
+          .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+        setLiveRooms(activeRooms);
+      },
+      onPermErr,
+    );
+
+    const unsubReviews = subscribeToCollection<BookReview>(
+      COLLECTIONS.REVIEWS,
+      (items) => {
+        setReviews(items);
+      },
+      onPermErr,
+    );
+
+    const unsubUsers = subscribeToCollection<UserAccount>(
+      COLLECTIONS.USERS,
+      (items) => {
+        const seenEmails = new Set<string>();
+        const synced: UserAccount[] = [];
+        for (const u of items) {
+          const emailKey = (u.email || '').trim().toLowerCase();
+          if (!emailKey || seenEmails.has(emailKey)) continue;
+          seenEmails.add(emailKey);
+          const isCreatorAccount = isCreatorEmailMatch(emailKey, creatorEmail);
+          synced.push({
+            ...u,
+            email: emailKey,
+            isCreator: isCreatorAccount,
+            isFounder: isCreatorAccount || Boolean(u.isFounder),
+            hasPlus: isCreatorAccount || Boolean(u.hasPlus),
+            hasAdminDelegation: isCreatorAccount || Boolean(u.hasAdminDelegation),
+            role: isCreatorAccount
+              ? 'Creador/a de Noctabooks'
+              : u.role === 'Creador/a de Noctabooks'
+                ? 'Lector/a y Escritor/a'
+                : u.role || 'Lector/a y Escritor/a',
+            referralCode: u.referralCode || generateReferralCode(u.name || 'Nocta'),
+            referredEmails: u.referredEmails ?? [],
+          });
+        }
+        setUsersDirectory(synced);
+      },
+      onPermErr,
+    );
+
+    const unsubFounders = subscribeToCollection<FounderAuthor>(
+      COLLECTIONS.FOUNDERS,
+      (items) => {
+        setFounders(items);
+      },
+      onPermErr,
+    );
+
+    const unsubReadingLists = subscribeToCollection<ReadingList>(
+      COLLECTIONS.READING_LISTS,
+      (items) => {
+        setReadingLists(items);
+        if (!initialListSlugCheckedRef.current && typeof window !== 'undefined') {
+          const listSlug = new URLSearchParams(window.location.search).get('lista');
+          if (listSlug) {
+            const foundList = items.find((l) => l.shareSlug === listSlug && l.isPublic);
+            if (foundList) {
+              setSharedListTarget(foundList);
+              initialListSlugCheckedRef.current = true;
+            }
+          } else {
+            initialListSlugCheckedRef.current = true;
+          }
+        }
+      },
+      onPermErr,
+    );
+
+    const unsubReports = subscribeToCollection<ModerationReport>(
+      COLLECTIONS.REPORTS,
+      (items) => {
+        setReports(items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')));
+      },
+      onPermErr,
+    );
+
+    const unsubFounderCodes = subscribeToCollection<FounderCode>(
+      COLLECTIONS.FOUNDER_CODES,
+      (items) => {
+        setFounderCodes(items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')));
+      },
+      onPermErr,
+    );
+
+    const unsubFanClub = subscribeToCollection<FanClubPost>(
+      COLLECTIONS.FAN_CLUB,
+      (items) => {
+        setFanClubPosts(items);
+      },
+      onPermErr,
+    );
+
+    const unsubAwards = subscribeToCollection<AwardCategory>(
+      COLLECTIONS.AWARDS,
+      (items) => {
+        setAwards(items);
+      },
+      onPermErr,
+    );
+
+    const unsubSchedules = subscribeToCollection<ScheduledRelease>(
+      COLLECTIONS.SCHEDULES,
+      (items) => {
+        setSchedule(items);
+      },
+      onPermErr,
+    );
+
+    const unsubReactions = subscribeToCollection<{
+      chapterId: string;
+      counts: Record<ChapterReactionKey, number>;
+    }>(
+      COLLECTIONS.CHAPTER_REACTIONS,
+      (items) => {
+        let localChoices: Record<string, ChapterReactionKey> = {};
+        try {
+          const raw = window.localStorage.getItem(MY_REACTIONS_STORAGE_KEY);
+          if (raw) localChoices = JSON.parse(raw) as Record<string, ChapterReactionKey>;
+        } catch {
+          // Ignore parse errors
+        }
+        const nextMap: ChapterReactionsMap = {};
+        for (const item of items) {
+          if (!item.chapterId) continue;
+          nextMap[item.chapterId] = {
+            counts: item.counts ?? {
+              destroyed: 0,
+              fire: 0,
+              shocked: 0,
+              next_now: 0,
+              love_hate: 0,
+            },
+            userReaction: localChoices[item.chapterId],
+          };
+        }
+        setChapterReactions(nextMap);
+      },
+      onPermErr,
+    );
+
+    const unsubCreatorNotifs = subscribeToCollection<AppNotification>(
+      COLLECTIONS.CREATOR_NOTIFICATIONS,
+      (items) => {
+        setCreatorNotifications(items);
+      },
+      onPermErr,
+    );
+
+    return () => {
+      unsubPlatform();
+      unsubNovels();
+      unsubLiveRooms();
+      unsubReviews();
+      unsubUsers();
+      unsubFounders();
+      unsubReadingLists();
+      unsubReports();
+      unsubFounderCodes();
+      unsubFanClub();
+      unsubAwards();
+      unsubSchedules();
+      unsubReactions();
+      unsubCreatorNotifs();
+    };
+  }, [creatorEmail]);
+
+  // Real-time Firestore subscriptions for the explicitly signed-in user's profile, notifications, and workspace
+  useEffect(() => {
+    setFirestoreErrorSessionEmail(sessionEmail);
+    if (!sessionEmail) {
+      setIsAuthenticated(false);
+      setUser(GUEST_USER);
+      workspaceLoadedForEmailRef.current = null;
+      return;
+    }
+
+    const cleanEmail = sessionEmail.trim().toLowerCase();
+    const userDocId = emailToDocId(cleanEmail);
+
+    const unsubUser = subscribeToDocument<UserAccount>(
+      COLLECTIONS.USERS,
+      userDocId,
+      (cloudUser) => {
+        if (!cloudUser) return;
+        if (cloudUser.suspended) {
+          markSuspendedLocal(
+            cleanEmail,
+            'Cuenta cerrada por incumplimiento de las Leyes de Noctabooks.',
+            'Leyes de Noctabooks',
+          );
+          setSuspendedInfo({
+            law: 'Leyes de Noctabooks',
+            reason: 'Cuenta suspendida permanentemente.',
+          });
+          setIsAuthenticated(false);
+          return;
+        }
+        const localSusp = getSuspendedRecordLocal(cleanEmail);
+        if (localSusp) {
+          setSuspendedInfo(localSusp);
+        }
+        const isCreatorAccount = isCreatorEmailMatch(cleanEmail, creatorEmail);
+        const syncedUser: UserAccount = {
+          ...cloudUser,
+          email: cleanEmail,
+          isCreator: isCreatorAccount,
+          isFounder: isCreatorAccount || Boolean(cloudUser.isFounder),
+          hasPlus: isCreatorAccount || Boolean(cloudUser.hasPlus),
+          hasAdminDelegation: isCreatorAccount || Boolean(cloudUser.hasAdminDelegation),
+          role: isCreatorAccount
+            ? 'Creador/a de Noctabooks'
+            : cloudUser.role === 'Creador/a de Noctabooks'
+              ? 'Lector/a y Escritor/a'
+              : cloudUser.role || 'Lector/a y Escritor/a',
+          notificationPreferences: {
+            ...DEFAULT_NOTIFICATION_PREFERENCES,
+            ...(cloudUser.notificationPreferences ?? {}),
+          },
+          referralCode: cloudUser.referralCode || generateReferralCode(cloudUser.name || 'Nocta'),
+          referredEmails: cloudUser.referredEmails ?? [],
+        };
+        setUser(syncedUser);
+        setIsAuthenticated(true);
+      },
+    );
+
+    const unsubUserNotifs = subscribeToDocument<{ items?: AppNotification[] }>(
+      COLLECTIONS.USER_NOTIFICATIONS,
+      userDocId,
+      (docData) => {
+        const list = Array.isArray(docData?.items) ? docData.items : [];
+        setUserNotificationsMap((prev) => ({
+          ...prev,
+          [cleanEmail]: list,
+        }));
+      },
+    );
+
+    const unsubWorkspace = subscribeToDocument<UserWorkspaceDoc>(
+      COLLECTIONS.USER_WORKSPACES,
+      userDocId,
+      (ws) => {
+        workspaceLoadedForEmailRef.current = cleanEmail;
+        if (!ws) return;
+        isRemoteWorkspaceUpdateRef.current = true;
+        if (Array.isArray(ws.library)) {
+          setLibrary(
+            ws.library.map((l) =>
+              l.coverUrl && isPollinationsOrBrokenUrl(l.coverUrl)
+                ? { ...l, coverUrl: getUnsplashBookCoverUrl(l.title) }
+                : l,
+            ),
+          );
+        }
+        if (ws.readingStreak) setReadingStreak(ws.readingStreak);
+        if (ws.bookmarks) setBookmarks(ws.bookmarks);
+        if (ws.privateNotes) setPrivateNotes(ws.privateNotes);
+        if (Array.isArray(ws.highlights)) setHighlights(ws.highlights);
+        if (ws.readingProgress) setReadingProgress(ws.readingProgress);
+        if (ws.writingProject) setWritingProject(ws.writingProject);
+        setTimeout(() => {
+          isRemoteWorkspaceUpdateRef.current = false;
+        }, 50);
+      },
+    );
+
+    return () => {
+      unsubUser();
+      unsubUserNotifs();
+      unsubWorkspace();
+    };
+  }, [sessionEmail, creatorEmail]);
 
   // Register sw-push.js and bridge incoming Service Worker Push messages into Noctabooks' centralized bell
   useEffect(() => {
@@ -701,19 +653,21 @@ export default function App() {
                 (n.title === swNotif.title && n.detail === swNotif.detail),
             );
             if (alreadyPresent) return prev;
+            const nextList = [
+              {
+                id: swNotif.id,
+                type: swType,
+                title: swNotif.title,
+                detail: swNotif.detail,
+                timeAgo: 'Ahora',
+                read: false,
+              },
+              ...list,
+            ];
+            saveUserNotifications(targetKey, nextList).catch(() => {});
             return {
               ...prev,
-              [targetKey]: [
-                {
-                  id: swNotif.id,
-                  type: swType,
-                  title: swNotif.title,
-                  detail: swNotif.detail,
-                  timeAgo: 'Ahora',
-                  read: false,
-                },
-                ...list,
-              ],
+              [targetKey]: nextList,
             };
           });
         }
@@ -733,131 +687,44 @@ export default function App() {
     };
   }, [hydrated, isAuthenticated, user.email, user.notificationPreferences]);
 
-  // Persist changes to IndexedDB automatically
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('is_authenticated_v1', isAuthenticated);
-  }, [isAuthenticated, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('user_v2', user);
-  }, [user, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('novels', novels);
-  }, [novels, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('founders_list', founders);
-  }, [founders, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('library', library);
-  }, [library, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('writing_project', writingProject);
-  }, [writingProject, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('schedule', schedule);
-  }, [schedule, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('highlights', highlights);
-  }, [highlights, hydrated]);
-
+  // Persist offline downloaded book IDs locally (strictly for offline-without-internet mode)
   useEffect(() => {
     if (!hydrated) return;
     saveOfflineState('downloaded_ids', downloadedNovelIds);
   }, [downloadedNovelIds, hydrated]);
 
+  // Persist personal workspace (library, streak, bookmarks, notes, highlights, progress, writingProject) to Firestore
   useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('reading_progress', readingProgress);
-  }, [readingProgress, hydrated]);
+    if (!hydrated || !isAuthenticated || !user.email) return;
+    const cleanEmail = user.email.trim().toLowerCase();
+    if (workspaceLoadedForEmailRef.current !== cleanEmail) return;
+    if (isRemoteWorkspaceUpdateRef.current) return;
 
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('awards_v2', awards);
-  }, [awards, hydrated]);
+    const timer = window.setTimeout(() => {
+      saveUserWorkspace(cleanEmail, {
+        library,
+        readingStreak,
+        bookmarks,
+        privateNotes,
+        highlights,
+        readingProgress,
+        writingProject,
+      }).catch(() => {});
+    }, 350);
 
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('fan_club', fanClubPosts);
-  }, [fanClubPosts, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('user_notifications_map_v1', userNotificationsMap);
-  }, [userNotificationsMap, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('creator_notifications', creatorNotifications);
-  }, [creatorNotifications, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('creator_email', creatorEmail);
-  }, [creatorEmail, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('users_directory', usersDirectory);
-  }, [usersDirectory, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('founder_codes', founderCodes);
-  }, [founderCodes, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('moderation_reports_v2', reports);
-  }, [reports, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('platform_config', platformConfig);
-  }, [platformConfig, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('book_reviews_v1', reviews);
-  }, [reviews, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('reading_streak_v1', readingStreak);
-  }, [readingStreak, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('reading_bookmarks_v1', bookmarks);
-  }, [bookmarks, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('private_novel_notes_v1', privateNotes);
-  }, [privateNotes, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('chapter_reactions_v1', chapterReactions);
-  }, [chapterReactions, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveOfflineState('reading_lists_v1', readingLists);
-  }, [readingLists, hydrated]);
+    return () => window.clearTimeout(timer);
+  }, [
+    hydrated,
+    isAuthenticated,
+    user.email,
+    library,
+    readingStreak,
+    bookmarks,
+    privateNotes,
+    highlights,
+    readingProgress,
+    writingProject,
+  ]);
 
   const isPrimaryCreator =
     isAuthenticated && isCreatorEmailMatch(user.email, creatorEmail);
@@ -865,10 +732,22 @@ export default function App() {
     isPrimaryCreator || (isAuthenticated && Boolean(user.hasAdminDelegation));
 
   const handleLogout = () => {
-    saveOfflineState('explicit_logged_out_v1', true);
-    saveOfflineState('explicit_auth_session_v2', false);
+    try {
+      window.localStorage.removeItem(SESSION_EMAIL_KEY);
+    } catch {
+      // ignore
+    }
+    setFirestoreErrorSessionEmail(null);
+    setSessionEmail(null);
     setIsAuthenticated(false);
     setUser(GUEST_USER);
+    setLibrary(INITIAL_LIBRARY);
+    setReadingStreak(INITIAL_READING_STREAK);
+    setBookmarks({});
+    setPrivateNotes({});
+    setHighlights([]);
+    setReadingProgress({});
+    setWritingProject(INITIAL_WRITING_PROJECT);
     setReaderTarget(null);
     setStudioNovelId(null);
     setShowCreatorPanel(false);
@@ -911,10 +790,14 @@ export default function App() {
         timeAgo: 'Ahora',
         read: false,
       };
-      setUserNotificationsMap((prev) => ({
-        ...prev,
-        [key]: [entry, ...(prev[key] ?? [])],
-      }));
+      setUserNotificationsMap((prev) => {
+        const nextList = [entry, ...(prev[key] ?? [])];
+        saveUserNotifications(key, nextList).catch(() => {});
+        return {
+          ...prev,
+          [key]: nextList,
+        };
+      });
     },
     [isNotificationAllowed],
   );
@@ -935,6 +818,11 @@ export default function App() {
       read: false,
     };
     setCreatorNotifications((prev) => [entry, ...prev]);
+    saveDocToFirestore(
+      COLLECTIONS.CREATOR_NOTIFICATIONS,
+      entry.id,
+      entry as unknown as Record<string, unknown>,
+    ).catch(() => {});
     if (!options?.skipCreatorBell) {
       enqueueNotificationForEmail(creatorEmail, n);
     }
@@ -1015,21 +903,23 @@ export default function App() {
             : nextGoal.lastCelebratedPeriodKey,
       };
 
-      setUser((prev) => ({ ...prev, readingGoal: sanitizedGoal }));
-      setUsersDirectory((prev) =>
-        prev.map((u) =>
-          u.email.toLowerCase() === user.email.toLowerCase()
-            ? { ...u, readingGoal: sanitizedGoal }
-            : u,
-        ),
-      );
+      setUser((prev) => {
+        const updated = { ...prev, readingGoal: sanitizedGoal };
+        if (updated.email) {
+          saveDocToFirestore(
+            COLLECTIONS.USERS,
+            emailToDocId(updated.email),
+            updated as unknown as Record<string, unknown>,
+          ).catch(() => {});
+        }
+        return updated;
+      });
     },
     [
       readingStreak.dailyMinutes,
       readingStreak.lastReadDate,
       readingStreak.monthlyMinutes,
       readingStreak.totalReadingMinutes,
-      user.email,
     ],
   );
 
@@ -1055,14 +945,17 @@ export default function App() {
         ...goal,
         lastCelebratedPeriodKey: periodKey,
       };
-      setUser((prev) => ({ ...prev, readingGoal: celebratedGoal }));
-      setUsersDirectory((prev) =>
-        prev.map((u) =>
-          u.email.toLowerCase() === user.email.toLowerCase()
-            ? { ...u, readingGoal: celebratedGoal }
-            : u,
-        ),
-      );
+      setUser((prev) => {
+        const updated = { ...prev, readingGoal: celebratedGoal };
+        if (updated.email) {
+          saveDocToFirestore(
+            COLLECTIONS.USERS,
+            emailToDocId(updated.email),
+            updated as unknown as Record<string, unknown>,
+          ).catch(() => {});
+        }
+        return updated;
+      });
       enqueueNotificationForEmail(user.email, {
         type: 'goal',
         title:
@@ -1092,6 +985,11 @@ export default function App() {
     };
     const updatedList = [created, ...reviews];
     setReviews(updatedList);
+    saveDocToFirestore(
+      COLLECTIONS.REVIEWS,
+      created.id,
+      created as unknown as Record<string, unknown>,
+    ).catch(() => {});
     const novelReviews = updatedList.filter((r) => r.novelId === newReview.novelId);
     if (novelReviews.length > 0) {
       const avg =
@@ -1101,6 +999,7 @@ export default function App() {
       setNovels((nPrev) =>
         nPrev.map((n) => (n.id === newReview.novelId ? { ...n, rating: avg } : n)),
       );
+      updateDocInFirestore(COLLECTIONS.NOVELS, newReview.novelId, { rating: avg }).catch(() => {});
     }
   };
 
@@ -1186,21 +1085,39 @@ export default function App() {
         const prevChoice = current.userReaction;
         const nextCounts = { ...current.counts };
 
+        let nextChoice: ChapterReactionKey | undefined;
         if (prevChoice === reactionKey) {
           nextCounts[reactionKey] = Math.max(0, (nextCounts[reactionKey] ?? 0) - 1);
-          return {
-            ...prev,
-            [chapterId]: { counts: nextCounts, userReaction: undefined },
-          };
+          nextChoice = undefined;
+        } else {
+          if (prevChoice) {
+            nextCounts[prevChoice] = Math.max(0, (nextCounts[prevChoice] ?? 0) - 1);
+          }
+          nextCounts[reactionKey] = (nextCounts[reactionKey] ?? 0) + 1;
+          nextChoice = reactionKey;
         }
 
-        if (prevChoice) {
-          nextCounts[prevChoice] = Math.max(0, (nextCounts[prevChoice] ?? 0) - 1);
+        try {
+          const raw = window.localStorage.getItem(MY_REACTIONS_STORAGE_KEY);
+          const localChoices = raw ? (JSON.parse(raw) as Record<string, ChapterReactionKey>) : {};
+          if (nextChoice) {
+            localChoices[chapterId] = nextChoice;
+          } else {
+            delete localChoices[chapterId];
+          }
+          window.localStorage.setItem(MY_REACTIONS_STORAGE_KEY, JSON.stringify(localChoices));
+        } catch {
+          // ignore
         }
-        nextCounts[reactionKey] = (nextCounts[reactionKey] ?? 0) + 1;
+
+        saveDocToFirestore(COLLECTIONS.CHAPTER_REACTIONS, chapterId, {
+          chapterId,
+          counts: nextCounts,
+        }).catch(() => {});
+
         return {
           ...prev,
-          [chapterId]: { counts: nextCounts, userReaction: reactionKey },
+          [chapterId]: { counts: nextCounts, userReaction: nextChoice },
         };
       });
     },
@@ -1225,6 +1142,11 @@ export default function App() {
       createdAt: new Date().toISOString().slice(0, 10),
     };
     setReadingLists((prev) => [created, ...prev]);
+    saveDocToFirestore(
+      COLLECTIONS.READING_LISTS,
+      created.id,
+      created as unknown as Record<string, unknown>,
+    ).catch(() => {});
   };
 
   const handleToggleLikeReadingList = (listId: string) => {
@@ -1232,11 +1154,15 @@ export default function App() {
       prev.map((l) => {
         if (l.id !== listId) return l;
         const nextLiked = !l.likedByMe;
-        return {
+        const updatedList = {
           ...l,
           likedByMe: nextLiked,
           likesCount: nextLiked ? l.likesCount + 1 : Math.max(0, l.likesCount - 1),
         };
+        updateDocInFirestore(COLLECTIONS.READING_LISTS, listId, {
+          likesCount: updatedList.likesCount,
+        }).catch(() => {});
+        return updatedList;
       }),
     );
     setSharedListTarget((prev) => {
@@ -1276,7 +1202,18 @@ export default function App() {
               c.id === chapterId ? { ...c, comments: [...c.comments, newComment] } : c,
             ),
           };
-    setNovels((prev) => prev.map(applyComment));
+    setNovels((prev) =>
+      prev.map((n) => {
+        if (n.id !== novelId) return n;
+        const updatedNovel = applyComment(n);
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          novelId,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return updatedNovel;
+      }),
+    );
     setReaderTarget((prev) =>
       prev && prev.novel.id === novelId ? { ...prev, novel: applyComment(prev.novel) } : prev,
     );
@@ -1327,7 +1264,18 @@ export default function App() {
               };
             }),
           };
-    setNovels((prev) => prev.map(applyVote));
+    setNovels((prev) =>
+      prev.map((n) => {
+        if (n.id !== novelId) return n;
+        const updatedNovel = applyVote(n);
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          novelId,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return updatedNovel;
+      }),
+    );
     setReaderTarget((prev) =>
       prev && prev.novel.id === novelId ? { ...prev, novel: applyVote(prev.novel) } : prev,
     );
@@ -1341,20 +1289,33 @@ export default function App() {
     setNovels((prev) =>
       prev.map((n) => {
         if (n.id !== novelId) return n;
-        return {
+        const updatedNovel: Novel = {
           ...n,
           characters: [...n.characters, char],
           relations: relation ? [...n.relations, relation] : n.relations,
         };
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          novelId,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return updatedNovel;
       }),
     );
   };
 
   const handleAddRelation = (novelId: string, rel: CharacterRelation) => {
     setNovels((prev) =>
-      prev.map((n) =>
-        n.id === novelId ? { ...n, relations: [...n.relations, rel] } : n,
-      ),
+      prev.map((n) => {
+        if (n.id !== novelId) return n;
+        const updatedNovel: Novel = { ...n, relations: [...n.relations, rel] };
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          novelId,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return updatedNovel;
+      }),
     );
   };
 
@@ -1367,7 +1328,7 @@ export default function App() {
     setNovels((prev) =>
       prev.map((n) => {
         if (n.id !== novelId) return n;
-        return {
+        const updatedNovel: Novel = {
           ...n,
           characters: n.characters.map((c) =>
             c.id === characterId
@@ -1379,6 +1340,12 @@ export default function App() {
               : c,
           ),
         };
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          novelId,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return updatedNovel;
       }),
     );
   };
@@ -1407,36 +1374,38 @@ export default function App() {
       const existing = prev.find((n) => n.title.toLowerCase() === novelTitle.toLowerCase());
       if (existing) {
         const nextNum = existing.chapters.length + 1;
-        return prev.map((n) =>
-          n.id === existing.id
-            ? {
-                ...n,
-                tropes: extras?.tropes && extras.tropes.length > 0 ? extras.tropes : n.tropes,
-                triggerWarnings:
-                  extras?.triggerWarnings && extras.triggerWarnings.length > 0
-                    ? extras.triggerWarnings
-                    : n.triggerWarnings,
-                sceneDivider: extras?.sceneDivider ?? n.sceneDivider,
-                coAuthorName: extras?.coAuthorName ?? n.coAuthorName,
-                coAuthorEmail: extras?.coAuthorEmail ?? n.coAuthorEmail,
-                chapters: [
-                  ...n.chapters,
-                  {
-                    id: `ch_${Date.now()}`,
-                    number: nextNum,
-                    title: chapterTitle,
-                    paragraphs: paragraphs.length > 0 ? paragraphs : [content],
-                    publishedAt: new Date().toISOString().slice(0, 10),
-                    wordCount,
-                    reads: 1,
-                    soundtrack: extras?.soundtrack,
-                    sceneDivider: extras?.sceneDivider,
-                    comments: [],
-                  },
-                ],
-              }
-            : n,
-        );
+        const updatedNovel: Novel = {
+          ...existing,
+          tropes: extras?.tropes && extras.tropes.length > 0 ? extras.tropes : existing.tropes,
+          triggerWarnings:
+            extras?.triggerWarnings && extras.triggerWarnings.length > 0
+              ? extras.triggerWarnings
+              : existing.triggerWarnings,
+          sceneDivider: extras?.sceneDivider ?? existing.sceneDivider,
+          coAuthorName: extras?.coAuthorName ?? existing.coAuthorName,
+          coAuthorEmail: extras?.coAuthorEmail ?? existing.coAuthorEmail,
+          chapters: [
+            ...existing.chapters,
+            {
+              id: `ch_${Date.now()}`,
+              number: nextNum,
+              title: chapterTitle,
+              paragraphs: paragraphs.length > 0 ? paragraphs : [content],
+              publishedAt: new Date().toISOString().slice(0, 10),
+              wordCount,
+              reads: 1,
+              soundtrack: extras?.soundtrack,
+              sceneDivider: extras?.sceneDivider,
+              comments: [],
+            },
+          ],
+        };
+        saveDocToFirestore(
+          COLLECTIONS.NOVELS,
+          updatedNovel.id,
+          updatedNovel as unknown as Record<string, unknown>,
+        ).catch(() => {});
+        return prev.map((n) => (n.id === existing.id ? updatedNovel : n));
       }
       const createdNovel: Novel = {
         id: `novel_${Date.now()}`,
@@ -1479,6 +1448,11 @@ export default function App() {
           definition: g.description,
         })),
       };
+      saveDocToFirestore(
+        COLLECTIONS.NOVELS,
+        createdNovel.id,
+        createdNovel as unknown as Record<string, unknown>,
+      ).catch(() => {});
       return [createdNovel, ...prev];
     });
 
@@ -1531,6 +1505,11 @@ export default function App() {
 
   const handleAccountSuspended = (law: string, reason: string) => {
     markSuspendedLocal(user.email, reason, law);
+    if (user.email) {
+      updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(user.email), { suspended: true }).catch(
+        () => {},
+      );
+    }
     setSuspendedInfo({ law, reason });
     pushCreatorAlert({
       type: 'report',
@@ -1556,6 +1535,11 @@ export default function App() {
       status: 'Pendiente',
     };
     setReports((prev) => [newRep, ...prev]);
+    saveDocToFirestore(
+      COLLECTIONS.REPORTS,
+      newRep.id,
+      newRep as unknown as Record<string, unknown>,
+    ).catch(() => {});
 
     const lowerReason = reason.toLowerCase();
     const isCopyrightInfringement =
@@ -1569,13 +1553,18 @@ export default function App() {
         prev.map((n) => {
           const matchesNovel =
             n.id === targetId || n.chapters.some((c) => c.id === targetId);
-          return matchesNovel
-            ? {
-                ...n,
-                copyrightHidden: true,
-                copyrightReportReason: reason,
-              }
-            : n;
+          if (!matchesNovel) return n;
+          const updatedNovel: Novel = {
+            ...n,
+            copyrightHidden: true,
+            copyrightReportReason: reason,
+          };
+          saveDocToFirestore(
+            COLLECTIONS.NOVELS,
+            updatedNovel.id,
+            updatedNovel as unknown as Record<string, unknown>,
+          ).catch(() => {});
+          return updatedNovel;
         }),
       );
     }
@@ -1659,6 +1648,11 @@ export default function App() {
       createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
     };
     setFounderCodes((prev) => [created, ...prev]);
+    saveDocToFirestore(
+      COLLECTIONS.FOUNDER_CODES,
+      created.id,
+      created as unknown as Record<string, unknown>,
+    ).catch(() => {});
     return created;
   };
 
@@ -1672,15 +1666,30 @@ export default function App() {
       return { ok: false, message: `Este código ya fue canjeado por ${match.redeemedByName}.` };
     }
     const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const redeemedCode: FounderCode = {
+      ...match,
+      redeemedByName: user.name,
+      redeemedByEmail: user.email,
+      redeemedAt: nowLabel,
+    };
     setFounderCodes((prev) =>
-      prev.map((fc) =>
-        fc.id === match.id
-          ? { ...fc, redeemedByName: user.name, redeemedByEmail: user.email, redeemedAt: nowLabel }
-          : fc,
-      ),
+      prev.map((fc) => (fc.id === match.id ? redeemedCode : fc)),
     );
+    saveDocToFirestore(
+      COLLECTIONS.FOUNDER_CODES,
+      redeemedCode.id,
+      redeemedCode as unknown as Record<string, unknown>,
+    ).catch(() => {});
+
     const updatedUser: UserAccount = { ...user, isFounder: true };
     setUser(updatedUser);
+    if (updatedUser.email) {
+      saveDocToFirestore(
+        COLLECTIONS.USERS,
+        emailToDocId(updatedUser.email),
+        updatedUser as unknown as Record<string, unknown>,
+      ).catch(() => {});
+    }
     setUsersDirectory((prev) =>
       prev.map((u) =>
         u.email.toLowerCase() === user.email.toLowerCase() ? { ...u, isFounder: true } : u,
@@ -1688,18 +1697,21 @@ export default function App() {
     );
     setFounders((prev) => {
       if (prev.some((f) => f.name.toLowerCase() === user.name.toLowerCase())) return prev;
-      return [
-        {
-          id: `auth_${user.id}`,
-          name: user.name,
-          specialty: 'Autor/a Fundador/a Noctabooks',
-          bio: user.bio || 'Escritor/a verificado/a con insignia dorada de Noctabooks.',
-          followers: 1,
-          novelsCount: novels.filter((n) => n.authorName === user.name).length,
-          isFollowing: false,
-        },
-        ...prev,
-      ];
+      const newFounder: FounderAuthor = {
+        id: `auth_${user.id}`,
+        name: user.name,
+        specialty: 'Autor/a Fundador/a Noctabooks',
+        bio: user.bio || 'Escritor/a verificado/a con insignia dorada de Noctabooks.',
+        followers: 1,
+        novelsCount: novels.filter((n) => n.authorName === user.name).length,
+        isFollowing: false,
+      };
+      saveDocToFirestore(
+        COLLECTIONS.FOUNDERS,
+        newFounder.id,
+        newFounder as unknown as Record<string, unknown>,
+      ).catch(() => {});
+      return [newFounder, ...prev];
     });
     pushCreatorAlert({
       type: 'founder_app',
@@ -1716,6 +1728,12 @@ export default function App() {
     if (!isPrimaryCreator) return;
     const cleanEmail = newEmail.trim().toLowerCase();
     setCreatorEmail(cleanEmail);
+    saveDocToFirestore(COLLECTIONS.PLATFORM, 'config', {
+      config: platformConfig,
+      creatorEmail: cleanEmail,
+      launchCleaned: launchCleanedRef.current,
+    }).catch(() => {});
+
     const existingMatch = usersDirectory.find(
       (u) => u.email.toLowerCase() === cleanEmail,
     );
@@ -1737,28 +1755,41 @@ export default function App() {
       role: 'Creador/a de Noctabooks',
     };
     setUser(updatedUser);
+    saveDocToFirestore(
+      COLLECTIONS.USERS,
+      emailToDocId(cleanEmail),
+      updatedUser as unknown as Record<string, unknown>,
+    ).catch(() => {});
+
+    try {
+      window.localStorage.setItem(SESSION_EMAIL_KEY, cleanEmail);
+    } catch {
+      // ignore
+    }
+    setSessionEmail(cleanEmail);
+
     setUsersDirectory((prev) => {
       const exists = prev.some((u) => u.email.toLowerCase() === cleanEmail);
-      if (exists) {
-        return prev.map((u) =>
-          u.email.toLowerCase() === cleanEmail || PRIMARY_CREATOR_EMAILS.has(u.email.toLowerCase())
-            ? {
-                ...u,
-                name: u.email.toLowerCase() === cleanEmail ? updatedUser.name : u.name,
-                isCreator: true,
-                isFounder: true,
-                hasAdminDelegation: true,
-                hasPlus: true,
-              }
-            : { ...u, isCreator: false },
-        );
-      }
-      return [
-        updatedUser,
-        ...prev.map((u) =>
-          PRIMARY_CREATOR_EMAILS.has(u.email.toLowerCase()) ? u : { ...u, isCreator: false },
-        ),
-      ];
+      const mapped = prev.map((u) => {
+        const lower = u.email.toLowerCase();
+        if (lower === cleanEmail || PRIMARY_CREATOR_EMAILS.has(lower)) {
+          return {
+            ...u,
+            name: lower === cleanEmail ? updatedUser.name : u.name,
+            isCreator: true,
+            isFounder: true,
+            hasAdminDelegation: true,
+            hasPlus: true,
+          };
+        }
+        if (u.isCreator) {
+          updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(lower), { isCreator: false }).catch(
+            () => {},
+          );
+        }
+        return { ...u, isCreator: false };
+      });
+      return exists ? mapped : [updatedUser, ...mapped];
     });
   };
 
@@ -1775,6 +1806,9 @@ export default function App() {
       }),
     );
     if (targetAccount) {
+      updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(targetAccount.email), {
+        hasAdminDelegation: nextGrant,
+      }).catch(() => {});
       try {
         await fetch('/api/platform/delegate', {
           method: 'POST',
@@ -1786,7 +1820,7 @@ export default function App() {
           }),
         });
       } catch {
-        // Offline state preserved
+        // Static Vercel deployment relies on Firestore
       }
       pushCreatorAlert({
         type: 'report',
@@ -1802,16 +1836,27 @@ export default function App() {
     setNovels((prev) =>
       prev.map((n) =>
         n.id === novelId
-          ? { ...n, copyrightHidden: false, copyrightReportReason: undefined }
+          ? { ...n, copyrightHidden: false, copyrightReportReason: '' }
           : n,
       ),
     );
+    updateDocInFirestore(COLLECTIONS.NOVELS, novelId, {
+      copyrightHidden: false,
+      copyrightReportReason: '',
+    }).catch(() => {});
+
+    const actionNote = 'Obra verificada y restaurada por el/la Creador/a.';
     setReports((prev) =>
-      prev.map((r) =>
-        r.targetId === novelId || targetNovel?.chapters.some((c) => c.id === r.targetId)
-          ? { ...r, status: 'Resuelta', actionNote: 'Obra verificada y restaurada por el/la Creador/a.' }
-          : r,
-      ),
+      prev.map((r) => {
+        const matches =
+          r.targetId === novelId || targetNovel?.chapters.some((c) => c.id === r.targetId);
+        if (!matches) return r;
+        updateDocInFirestore(COLLECTIONS.REPORTS, r.id, {
+          status: 'Resuelta',
+          actionNote,
+        }).catch(() => {});
+        return { ...r, status: 'Resuelta', actionNote };
+      }),
     );
   };
 
@@ -1850,17 +1895,19 @@ export default function App() {
     const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
 
     if (action === 'advertencia') {
+      const actionNote = `Advertencia interna enviada (${timestamp}).`;
       setReports((prev) =>
         prev.map((r) =>
           r.id === reportId
-            ? {
-                ...r,
-                status: 'Advertida',
-                actionNote: `Advertencia interna enviada (${timestamp}).`,
-              }
+            ? { ...r, status: 'Advertida', actionNote }
             : r,
         ),
       );
+      updateDocInFirestore(COLLECTIONS.REPORTS, reportId, {
+        status: 'Advertida',
+        actionNote,
+      }).catch(() => {});
+
       const targetOwnerEmail = (() => {
         if (target.targetType === 'chapter') {
           const ownerNovel = novels.find(
@@ -1914,36 +1961,49 @@ export default function App() {
             .map((n) => {
               const hasChapter = n.chapters.some((c) => c.id === target.targetId);
               if (!hasChapter) return n;
+              const remainingChapters = n.chapters.filter((c) => c.id !== target.targetId);
+              if (remainingChapters.length === 0) {
+                deleteDocFromFirestore(COLLECTIONS.NOVELS, n.id).catch(() => {});
+              } else {
+                updateDocInFirestore(COLLECTIONS.NOVELS, n.id, {
+                  chapters: remainingChapters,
+                }).catch(() => {});
+              }
               return {
                 ...n,
-                chapters: n.chapters.filter((c) => c.id !== target.targetId),
+                chapters: remainingChapters,
               };
             })
             .filter((n) => n.chapters.length > 0),
         );
       } else {
-        // Profile content removal: remove works associated with the reported profile
         const cleanName = target.targetTitle.replace(/^Perfil de\s+/i, '').trim().toLowerCase();
-        setNovels((prev) =>
-          prev.filter(
+        setNovels((prev) => {
+          prev.forEach((n) => {
+            if (n.authorId === target.targetId || n.authorName.toLowerCase() === cleanName) {
+              deleteDocFromFirestore(COLLECTIONS.NOVELS, n.id).catch(() => {});
+            }
+          });
+          return prev.filter(
             (n) =>
               n.authorId !== target.targetId &&
               n.authorName.toLowerCase() !== cleanName,
-          ),
-        );
+          );
+        });
       }
 
+      const actionNote = `Contenido retirado por Moderación (${timestamp}).`;
       setReports((prev) =>
         prev.map((r) =>
           r.id === reportId
-            ? {
-                ...r,
-                status: 'Contenido eliminado',
-                actionNote: `Contenido retirado por Moderación (${timestamp}).`,
-              }
+            ? { ...r, status: 'Contenido eliminado', actionNote }
             : r,
         ),
       );
+      updateDocInFirestore(COLLECTIONS.REPORTS, reportId, {
+        status: 'Contenido eliminado',
+        actionNote,
+      }).catch(() => {});
       pushCreatorAlert({
         type: 'report',
         title: 'Contenido eliminado',
@@ -1969,6 +2029,9 @@ export default function App() {
           const matchesName = u.name.toLowerCase() === matchedAuthorName;
           if (matchesId || matchesName) {
             markSuspendedLocal(u.email, `Suspensión desde Gestión de Denuncias: ${target.reason}`, 'Moderación de Creador/a');
+            updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(u.email), {
+              suspended: true,
+            }).catch(() => {});
             if (u.email.toLowerCase() === user.email.toLowerCase()) {
               setSuspendedInfo({
                 law: 'Moderación de Creador/a',
@@ -1981,21 +2044,29 @@ export default function App() {
         }),
       );
 
-      setFounders((prev) =>
-        prev.filter((f) => f.id !== target.targetId && f.name.toLowerCase() !== matchedAuthorName),
-      );
+      setFounders((prev) => {
+        prev.forEach((f) => {
+          if (f.id === target.targetId || f.name.toLowerCase() === matchedAuthorName) {
+            deleteDocFromFirestore(COLLECTIONS.FOUNDERS, f.id).catch(() => {});
+          }
+        });
+        return prev.filter(
+          (f) => f.id !== target.targetId && f.name.toLowerCase() !== matchedAuthorName,
+        );
+      });
 
+      const actionNote = `Usuario/a suspendido/a permanentemente (${timestamp}).`;
       setReports((prev) =>
         prev.map((r) =>
           r.id === reportId
-            ? {
-                ...r,
-                status: 'Usuario suspendido',
-                actionNote: `Usuario/a suspendido/a permanentemente (${timestamp}).`,
-              }
+            ? { ...r, status: 'Usuario suspendido', actionNote }
             : r,
         ),
       );
+      updateDocInFirestore(COLLECTIONS.REPORTS, reportId, {
+        status: 'Usuario suspendido',
+        actionNote,
+      }).catch(() => {});
       pushCreatorAlert({
         type: 'report',
         title: 'Usuario/a suspendido/a',
@@ -2007,12 +2078,18 @@ export default function App() {
     setReports((prev) =>
       prev.map((r) => (r.id === reportId ? { ...r, status: 'Resuelta' } : r)),
     );
+    updateDocInFirestore(COLLECTIONS.REPORTS, reportId, { status: 'Resuelta' }).catch(() => {});
   };
 
   const handleUpdatePlatformConfig = useCallback(
     async (next: PlatformConfig, options?: { silent?: boolean }) => {
       if (!isPrimaryCreator) return;
       setPlatformConfig(next);
+      saveDocToFirestore(COLLECTIONS.PLATFORM, 'config', {
+        config: next,
+        creatorEmail,
+        launchCleaned: launchCleanedRef.current,
+      }).catch(() => {});
       try {
         await fetch('/api/platform/config', {
           method: 'POST',
@@ -2026,7 +2103,7 @@ export default function App() {
           }),
         });
       } catch {
-        // Offline IndexedDB state remains persisted
+        // Static Vercel deployment relies on Firestore
       }
       if (!options?.silent) {
         pushCreatorAlert({
@@ -2043,6 +2120,7 @@ export default function App() {
 
   const handleClearTestData = useCallback(() => {
     if (!isPrimaryCreator) return;
+    launchCleanedRef.current = true;
     setNovels([]);
     setFounders([]);
     setAwards([]);
@@ -2064,34 +2142,67 @@ export default function App() {
     setUserNotificationsMap({});
     setReadingStreak(INITIAL_READING_STREAK);
     setWritingProject(INITIAL_WRITING_PROJECT);
-    setUsersDirectory((prev) => {
-      const creatorEntry = prev.find(
-        (u) =>
-          u.email.toLowerCase() === user.email.toLowerCase() ||
-          isCreatorEmailMatch(u.email, creatorEmail),
-      );
-      const baseCreator: UserAccount = creatorEntry
-        ? {
-            ...creatorEntry,
-            isCreator: true,
-            isFounder: true,
-            hasAdminDelegation: true,
-            hasPlus: true,
-            referredEmails: [],
-          }
-        : {
-            ...user,
-            isCreator: true,
-            isFounder: true,
-            hasAdminDelegation: true,
-            hasPlus: true,
-            referredEmails: [],
-          };
-      return [baseCreator];
-    });
+
+    const creatorEntry = usersDirectory.find(
+      (u) =>
+        u.email.toLowerCase() === user.email.toLowerCase() ||
+        isCreatorEmailMatch(u.email, creatorEmail),
+    );
+    const baseCreator: UserAccount = creatorEntry
+      ? {
+          ...creatorEntry,
+          isCreator: true,
+          isFounder: true,
+          hasAdminDelegation: true,
+          hasPlus: true,
+          referredEmails: [],
+        }
+      : {
+          ...user,
+          isCreator: true,
+          isFounder: true,
+          hasAdminDelegation: true,
+          hasPlus: true,
+          referredEmails: [],
+        };
+
+    setUsersDirectory([baseCreator]);
     setUser((prev) => ({ ...prev, referredEmails: [] }));
+
+    saveDocToFirestore(COLLECTIONS.PLATFORM, 'config', {
+      config: platformConfig,
+      creatorEmail,
+      launchCleaned: true,
+    }).catch(() => {});
+
+    clearCloudCollections([
+      COLLECTIONS.NOVELS,
+      COLLECTIONS.FOUNDERS,
+      COLLECTIONS.AWARDS,
+      COLLECTIONS.LIVE_ROOMS,
+      COLLECTIONS.SCHEDULES,
+      COLLECTIONS.REPORTS,
+      COLLECTIONS.REVIEWS,
+      COLLECTIONS.FAN_CLUB,
+      COLLECTIONS.READING_LISTS,
+      COLLECTIONS.CHAPTER_REACTIONS,
+      COLLECTIONS.FOUNDER_CODES,
+      COLLECTIONS.CREATOR_NOTIFICATIONS,
+      COLLECTIONS.USER_NOTIFICATIONS,
+      COLLECTIONS.USER_WORKSPACES,
+      COLLECTIONS.USERS,
+    ])
+      .then(() =>
+        saveDocToFirestore(
+          COLLECTIONS.USERS,
+          emailToDocId(baseCreator.email),
+          baseCreator as unknown as Record<string, unknown>,
+        ),
+      )
+      .catch(() => {});
+
     saveOfflineState('launch_cleanup_v1', true);
-  }, [creatorEmail, isPrimaryCreator, user]);
+  }, [creatorEmail, isPrimaryCreator, platformConfig, user, usersDirectory]);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
   const studioNovel = studioNovelId ? novels.find((n) => n.id === studioNovelId) ?? null : null;
@@ -2124,6 +2235,11 @@ export default function App() {
           onBack={() => setReaderTarget(null)}
           onJoinPlusWaitlist={() => {
             setUser((prev) => ({ ...prev, plusWaitlistJoined: true }));
+            if (user.email) {
+              updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(user.email), {
+                plusWaitlistJoined: true,
+              }).catch(() => {});
+            }
             setUsersDirectory((prev) =>
               prev.map((u) =>
                 u.email.toLowerCase() === user.email.toLowerCase()
@@ -2279,6 +2395,19 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-6">
+        {firestoreError && (
+          <div className="mb-4 rounded-xl border border-[#8E2438] bg-[#1A0D11] px-4 py-3 text-xs text-[#F5EFE6] flex items-center justify-between gap-3">
+            <span>{firestoreError}</span>
+            <button
+              type="button"
+              onClick={() => setFirestoreError(null)}
+              className="text-[#D4AF37] font-semibold hover:underline shrink-0"
+            >
+              Cerrar
+            </button>
+          </div>
+        )}
+
         {activeNav === 'inicio' && (
           <ExploreView
             novels={novels}
@@ -2323,15 +2452,20 @@ export default function App() {
                 return;
               }
               setFounders((prev) =>
-                prev.map((f) =>
-                  f.id === fId
-                    ? {
-                        ...f,
-                        isFollowing: !f.isFollowing,
-                        followers: f.isFollowing ? f.followers - 1 : f.followers + 1,
-                      }
-                    : f,
-                ),
+                prev.map((f) => {
+                  if (f.id !== fId) return f;
+                  const updatedFounder: FounderAuthor = {
+                    ...f,
+                    isFollowing: !f.isFollowing,
+                    followers: f.isFollowing ? f.followers - 1 : f.followers + 1,
+                  };
+                  saveDocToFirestore(
+                    COLLECTIONS.FOUNDERS,
+                    fId,
+                    updatedFounder as unknown as Record<string, unknown>,
+                  ).catch(() => {});
+                  return updatedFounder;
+                }),
               );
             }}
             onVoteAward={(catId, nomId) => {
@@ -2342,7 +2476,7 @@ export default function App() {
               setAwards((prev) =>
                 prev.map((cat) => {
                   if (cat.id !== catId || cat.votedNomineeId === nomId) return cat;
-                  return {
+                  const updatedCat: AwardCategory = {
                     ...cat,
                     votedNomineeId: nomId,
                     nominees: cat.nominees.map((nom) => {
@@ -2351,6 +2485,12 @@ export default function App() {
                       return nom;
                     }),
                   };
+                  saveDocToFirestore(
+                    COLLECTIONS.AWARDS,
+                    catId,
+                    updatedCat as unknown as Record<string, unknown>,
+                  ).catch(() => {});
+                  return updatedCat;
                 }),
               );
             }}
@@ -2425,12 +2565,20 @@ export default function App() {
             }
             onOpenEntryInReader={handleOpenLibraryEntryInReader}
             onCreateReadingList={handleCreateReadingList}
-            onDeleteReadingList={(listId) =>
-              setReadingLists((prev) => prev.filter((l) => l.id !== listId))
-            }
+            onDeleteReadingList={(listId) => {
+              setReadingLists((prev) => prev.filter((l) => l.id !== listId));
+              deleteDocFromFirestore(COLLECTIONS.READING_LISTS, listId).catch(() => {});
+            }}
             onToggleListPublic={(listId) =>
               setReadingLists((prev) =>
-                prev.map((l) => (l.id === listId ? { ...l, isPublic: !l.isPublic } : l)),
+                prev.map((l) => {
+                  if (l.id !== listId) return l;
+                  const nextPublic = !l.isPublic;
+                  updateDocInFirestore(COLLECTIONS.READING_LISTS, listId, {
+                    isPublic: nextPublic,
+                  }).catch(() => {});
+                  return { ...l, isPublic: nextPublic };
+                }),
               )
             }
             onOpenSharedList={(list) => setSharedListTarget(list)}
@@ -2447,6 +2595,11 @@ export default function App() {
             onPublishChapter={handlePublishChapter}
             onScheduleRelease={(rel) => {
               setSchedule((prev) => [rel, ...prev]);
+              saveDocToFirestore(
+                COLLECTIONS.SCHEDULES,
+                rel.id,
+                rel as unknown as Record<string, unknown>,
+              ).catch(() => {});
               pushNotification({
                 type: 'chapter',
                 title: 'Estreno programado',
@@ -2462,7 +2615,23 @@ export default function App() {
             rooms={liveRooms}
             initialMessages={INITIAL_LIVE_MESSAGES}
             userName={user.name}
-            onCreateRoom={(room) => setLiveRooms((prev) => [room, ...prev])}
+            userEmail={user.email}
+            userIsFounder={user.isFounder}
+            isCreator={canAccessCreatorPanel}
+            onCreateRoom={(room) => {
+              setLiveRooms((prev) => [room, ...prev]);
+              saveDocToFirestore(
+                COLLECTIONS.LIVE_ROOMS,
+                room.id,
+                room as unknown as Record<string, unknown>,
+              ).catch(() => {});
+            }}
+            onEndRoom={(roomId) => {
+              setLiveRooms((prev) => prev.filter((r) => r.id !== roomId));
+              updateDocInFirestore(COLLECTIONS.LIVE_ROOMS, roomId, {
+                status: 'Finalizada',
+              }).catch(() => {});
+            }}
           />
         )}
 
@@ -2477,6 +2646,13 @@ export default function App() {
             library={library}
             onUpdateUser={(updated) => {
               setUser(updated);
+              if (updated.email) {
+                saveDocToFirestore(
+                  COLLECTIONS.USERS,
+                  emailToDocId(updated.email),
+                  updated as unknown as Record<string, unknown>,
+                ).catch(() => {});
+              }
               setUsersDirectory((prev) =>
                 prev.map((u) =>
                   u.email.toLowerCase() === updated.email.toLowerCase()
@@ -2493,18 +2669,31 @@ export default function App() {
             }}
             onOpenReader={(nId) => handleOpenReader(nId)}
             onOpenCharacterStudio={(nId) => setStudioNovelId(nId)}
-            onAddFanClubPost={(post) => setFanClubPosts((prev) => [post, ...prev])}
+            onAddFanClubPost={(post) => {
+              setFanClubPosts((prev) => [post, ...prev]);
+              saveDocToFirestore(
+                COLLECTIONS.FAN_CLUB,
+                post.id,
+                post as unknown as Record<string, unknown>,
+              ).catch(() => {});
+            }}
             onVoteFanClubPoll={(postId, optionId) => {
               setFanClubPosts((prev) =>
                 prev.map((p) => {
                   if (p.id !== postId || !p.pollOptions || p.votedOptionId) return p;
-                  return {
+                  const updatedPost: FanClubPost = {
                     ...p,
                     votedOptionId: optionId,
                     pollOptions: p.pollOptions.map((o) =>
                       o.id === optionId ? { ...o, votes: o.votes + 1 } : o,
                     ),
                   };
+                  saveDocToFirestore(
+                    COLLECTIONS.FAN_CLUB,
+                    postId,
+                    updatedPost as unknown as Record<string, unknown>,
+                  ).catch(() => {});
+                  return updatedPost;
                 }),
               );
             }}
@@ -2594,13 +2783,17 @@ export default function App() {
         onClose={() => setShowNotifications(false)}
         onMarkAllRead={() => {
           if (!activeUserEmailKey) return;
-          setUserNotificationsMap((prev) => ({
-            ...prev,
-            [activeUserEmailKey]: (prev[activeUserEmailKey] ?? []).map((n) => ({
+          setUserNotificationsMap((prev) => {
+            const nextList = (prev[activeUserEmailKey] ?? []).map((n) => ({
               ...n,
               read: true,
-            })),
-          }));
+            }));
+            saveUserNotifications(activeUserEmailKey, nextList).catch(() => {});
+            return {
+              ...prev,
+              [activeUserEmailKey]: nextList,
+            };
+          });
         }}
       />
 
@@ -2637,6 +2830,9 @@ export default function App() {
             setUsersDirectory((prev) =>
               prev.map((u) => (u.id === userId ? { ...u, hasPlus: nextPlus } : u)),
             );
+            updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(target.email), {
+              hasPlus: nextPlus,
+            }).catch(() => {});
             if (target.email.toLowerCase() === user.email.toLowerCase()) {
               setUser((curr) => ({ ...curr, hasPlus: nextPlus }));
             }
@@ -2649,42 +2845,62 @@ export default function App() {
             setUsersDirectory((prev) =>
               prev.map((u) => (u.id === userId ? { ...u, isFounder: nextFounder } : u)),
             );
+            updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(target.email), {
+              isFounder: nextFounder,
+            }).catch(() => {});
             if (target.email.toLowerCase() === user.email.toLowerCase()) {
               setUser((curr) => ({ ...curr, isFounder: nextFounder }));
             }
             if (nextFounder) {
-              setFounders((fPrev) =>
-                fPrev.some((f) => f.name.toLowerCase() === target.name.toLowerCase())
-                  ? fPrev
-                  : [
-                      {
-                        id: `auth_${target.id}`,
-                        name: target.name,
-                        specialty: 'Escritor/a Fundador/a',
-                        bio: target.bio,
-                        followers: 1,
-                        novelsCount: novels.filter((n) => n.authorName === target.name).length,
-                        isFollowing: false,
-                      },
-                      ...fPrev,
-                    ],
-              );
+              setFounders((fPrev) => {
+                if (fPrev.some((f) => f.name.toLowerCase() === target.name.toLowerCase())) {
+                  return fPrev;
+                }
+                const newFounder: FounderAuthor = {
+                  id: `auth_${target.id}`,
+                  name: target.name,
+                  specialty: 'Escritor/a Fundador/a',
+                  bio: target.bio,
+                  followers: 1,
+                  novelsCount: novels.filter((n) => n.authorName === target.name).length,
+                  isFollowing: false,
+                };
+                saveDocToFirestore(
+                  COLLECTIONS.FOUNDERS,
+                  newFounder.id,
+                  newFounder as unknown as Record<string, unknown>,
+                ).catch(() => {});
+                return [newFounder, ...fPrev];
+              });
             }
           }}
           onToggleUserDelegation={handleToggleUserDelegation}
           onToggleUserSuspend={(userId) => {
+            const target = usersDirectory.find((u) => u.id === userId);
+            if (!target) return;
+            const nextSuspended = !target.suspended;
             setUsersDirectory((prev) =>
-              prev.map((u) => (u.id === userId ? { ...u, suspended: !u.suspended } : u)),
+              prev.map((u) => (u.id === userId ? { ...u, suspended: nextSuspended } : u)),
             );
+            updateDocInFirestore(COLLECTIONS.USERS, emailToDocId(target.email), {
+              suspended: nextSuspended,
+            }).catch(() => {});
           }}
           onToggleNovelFeatured={(novelId) => {
+            const targetNovel = novels.find((n) => n.id === novelId);
+            if (!targetNovel) return;
+            const nextFeatured = !targetNovel.isFeatured;
             setNovels((prev) =>
-              prev.map((n) => (n.id === novelId ? { ...n, isFeatured: !n.isFeatured } : n)),
+              prev.map((n) => (n.id === novelId ? { ...n, isFeatured: nextFeatured } : n)),
             );
+            updateDocInFirestore(COLLECTIONS.NOVELS, novelId, {
+              isFeatured: nextFeatured,
+            }).catch(() => {});
           }}
           onRestoreCopyrightNovel={handleRestoreCopyrightNovel}
           onDeleteNovel={(novelId) => {
             setNovels((prev) => prev.filter((n) => n.id !== novelId));
+            deleteDocFromFirestore(COLLECTIONS.NOVELS, novelId).catch(() => {});
           }}
           onReportQuickAction={handleReportQuickAction}
           onGenerateFounderCode={handleGenerateFounderCode}
@@ -2794,12 +3010,38 @@ export default function App() {
                   })
                 : updatedDirWithNew;
 
-            saveOfflineState('explicit_logged_out_v1', false);
-            saveOfflineState('explicit_auth_session_v2', true);
+            try {
+              window.localStorage.setItem(SESSION_EMAIL_KEY, cleanNewEmail);
+            } catch {
+              // ignore
+            }
+            setFirestoreErrorSessionEmail(cleanNewEmail);
+            setSessionEmail(cleanNewEmail);
             setUsersDirectory(finalDirectory);
             setUser(enrichedUser);
             setIsAuthenticated(true);
             setShowAuthModal(false);
+
+            saveDocToFirestore(
+              COLLECTIONS.USERS,
+              emailToDocId(cleanNewEmail),
+              enrichedUser as unknown as Record<string, unknown>,
+            ).catch(() => {});
+
+            if (!existingAccount && normalizedRef) {
+              finalDirectory.forEach((u) => {
+                if (
+                  u.email.toLowerCase() !== cleanNewEmail &&
+                  (u.referralCode || '').toUpperCase() === normalizedRef
+                ) {
+                  saveDocToFirestore(
+                    COLLECTIONS.USERS,
+                    emailToDocId(u.email),
+                    u as unknown as Record<string, unknown>,
+                  ).catch(() => {});
+                }
+              });
+            }
 
             const hasExistingBellItems = (userNotificationsMap[cleanNewEmail] ?? []).length > 0;
             if (!existingAccount || !hasExistingBellItems) {

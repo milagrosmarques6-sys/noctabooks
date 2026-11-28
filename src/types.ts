@@ -373,13 +373,15 @@ export interface LiveRoom {
   id: string;
   title: string;
   hostName: string;
+  hostEmail?: string;
   hostIsFounder: boolean;
   mode: 'Video' | 'Audio';
   privacy: 'Pública' | 'Club de Fans';
-  status: 'En Vivo' | 'Programada';
+  status: 'En Vivo' | 'Programada' | 'Finalizada';
   scheduledTime?: string;
   viewersCount: number;
   topic: string;
+  createdAtMs?: number;
 }
 
 export interface LiveMessage {
@@ -391,6 +393,7 @@ export interface LiveMessage {
   isQuestion: boolean;
   isHighlighted: boolean;
   createdAt: string;
+  createdAtMs?: number;
 }
 
 export interface AppNotification {

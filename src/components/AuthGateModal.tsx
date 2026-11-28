@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Ban, BookOpen, Feather, Gift, Lock, ShieldAlert } from 'lucide-react';
 import { generateReferralCode, INITIAL_PLATFORM_CONFIG } from '../data/seedData';
 import type { PlatformConfig, UserAccount } from '../types';
+import { fetchUserByEmail } from '../utils/firestoreSync';
 import { RichLegalText } from '../utils/richText';
 import { getSuspendedRecordLocal, markSuspendedLocal } from '../utils/storage';
 
@@ -78,19 +79,20 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
     setError(null);
 
     const cleanEmail = email.trim().toLowerCase();
+    const cleanName = name.trim();
     if (!platformConfig.publicRegistrationEnabled && !isAuthorizedCreatorEmail(cleanEmail)) {
       setError(platformConfig.maintenanceMessage);
       return;
     }
 
-    const localSuspended = getSuspendedRecordLocal(email);
+    const localSuspended = getSuspendedRecordLocal(cleanEmail);
     if (localSuspended) {
       setError(`Cuenta bloqueada permanentemente: ${localSuspended.reason}`);
       return;
     }
 
-    if (!name.trim() || !email.trim() || !dob) {
-      setError('Completá tu seudónimo, correo y fecha de nacimiento.');
+    if (cleanName.length < 2 || !cleanEmail.includes('@') || !dob) {
+      setError('Completá tu seudónimo, un correo válido y tu fecha de nacimiento.');
       return;
     }
 
@@ -116,67 +118,96 @@ export const AuthGateModal: React.FC<AuthGateModalProps> = ({
 
     setLoading(true);
     try {
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, email, dob, acceptedLaws, acceptedCopyright }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.suspended) {
-          markSuspendedLocal(email, data.reason || 'Infracción grave', 'Leyes de Noctabooks');
+      // Check cloud suspension / existing profile in Firestore
+      let cloudProfile: UserAccount | null = null;
+      try {
+        cloudProfile = await fetchUserByEmail(cleanEmail);
+        if (cloudProfile?.suspended) {
+          markSuspendedLocal(
+            cleanEmail,
+            'Cuenta suspendida por incumplimiento de las Leyes de Noctabooks.',
+            'Leyes de Noctabooks',
+          );
+          setError('Esta cuenta fue cerrada permanentemente por infringir las Leyes de Noctabooks.');
+          setLoading(false);
+          return;
         }
-        setError(data.error || 'No se pudo completar el registro.');
-        setLoading(false);
-        return;
+      } catch {
+        // Non-blocking fallback if Firestore check fails temporarily
+      }
+
+      // Optional backend registration check when local Express server is available
+      try {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: cleanName, email: cleanEmail, dob, acceptedLaws, acceptedCopyright }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as { suspended?: boolean; error?: string };
+          if (!res.ok) {
+            if (data.suspended) {
+              markSuspendedLocal(cleanEmail, data.error || 'Infracción grave', 'Leyes de Noctabooks');
+            }
+            setError(data.error || 'No se pudo completar el registro.');
+            setLoading(false);
+            return;
+          }
+        }
+      } catch {
+        // Static Vercel deployment or offline PWA proceeds via Firestore directly
       }
 
       const cleanReferral = referralInput.trim().toUpperCase() || undefined;
-      const isCreatorMatch =
-        Boolean(data.user?.isCreator) || isAuthorizedCreatorEmail(cleanEmail);
-      onAuthenticated(
-        {
-          ...data.user,
-          isCreator: isCreatorMatch,
-          acceptedCopyrightDeclaration: true,
-          bio: isCreatorMatch
-            ? 'Creador/a y Administrador/a de Noctabooks. Curador/a del catálogo nocturno y responsable de la comunidad literaria.'
-            : 'Lector/a nocturno/a y escritor/a en Noctabooks. Amante del misterio, el terciopelo y los manuscritos sin tregua.',
-          themePreference: 'obsidiana',
-          referralCode: generateReferralCode(name.trim()),
-          referredByCode: cleanReferral,
-          referredEmails: [],
-        },
-        cleanReferral,
-      );
-    } catch {
-      // Offline fallback registration if offline PWA
-      const cleanReferral = referralInput.trim().toUpperCase() || undefined;
       const isCreatorMatch = isAuthorizedCreatorEmail(cleanEmail);
-      onAuthenticated(
-        {
-          id: `usr_${Date.now()}`,
-          name: name.trim(),
-          email: cleanEmail,
-          dob,
-          acceptedLaws: true,
-          acceptedCopyrightDeclaration: true,
-          isCreator: isCreatorMatch,
-          isFounder: isCreatorMatch,
-          hasPlus: isCreatorMatch,
-          hasAdminDelegation: isCreatorMatch,
-          bio: isCreatorMatch
-            ? 'Creador/a y Administrador/a de Noctabooks. Curador/a del catálogo nocturno y responsable de la comunidad literaria.'
-            : 'Lector/a nocturno/a y escritor/a en Noctabooks.',
-          role: isCreatorMatch ? 'Creador/a de Noctabooks' : 'Lector/a y Escritor/a',
-          createdAt: new Date().toISOString(),
-          themePreference: 'obsidiana',
-          referralCode: generateReferralCode(name.trim()),
-          referredByCode: cleanReferral,
-          referredEmails: [],
-        },
-        cleanReferral,
-      );
+
+      const resolvedAccount: UserAccount = cloudProfile
+        ? {
+            ...cloudProfile,
+            name: cleanName || cloudProfile.name,
+            email: cleanEmail,
+            dob,
+            acceptedLaws: true,
+            acceptedCopyrightDeclaration: true,
+            isCreator: isCreatorMatch,
+            isFounder: isCreatorMatch || cloudProfile.isFounder,
+            hasPlus: isCreatorMatch || cloudProfile.hasPlus,
+            hasAdminDelegation: isCreatorMatch || Boolean(cloudProfile.hasAdminDelegation),
+            role: isCreatorMatch
+              ? 'Creador/a de Noctabooks'
+              : cloudProfile.role === 'Creador/a de Noctabooks'
+                ? 'Lector/a y Escritor/a'
+                : cloudProfile.role || 'Lector/a y Escritor/a',
+          }
+        : {
+            id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: cleanName,
+            email: cleanEmail,
+            dob,
+            acceptedLaws: true,
+            acceptedCopyrightDeclaration: true,
+            isCreator: isCreatorMatch,
+            isFounder: isCreatorMatch,
+            hasPlus: isCreatorMatch,
+            hasAdminDelegation: isCreatorMatch,
+            bio: isCreatorMatch
+              ? 'Creador/a y Administrador/a de Noctabooks. Curador/a del catálogo nocturno y responsable de la comunidad literaria.'
+              : 'Lector/a nocturno/a y escritor/a en Noctabooks. Amante del misterio, el terciopelo y los manuscritos sin tregua.',
+            role: isCreatorMatch ? 'Creador/a de Noctabooks' : 'Lector/a y Escritor/a',
+            createdAt: new Date().toISOString(),
+            themePreference: 'obsidiana',
+            notificationPreferences: {
+              newChapters: true,
+              commentsOnOwnWorks: true,
+              systemAlerts: true,
+            },
+            referralCode: generateReferralCode(cleanName),
+            referredByCode: cleanReferral,
+            referredEmails: [],
+          };
+
+      onAuthenticated(resolvedAccount, cleanReferral);
     } finally {
       setLoading(false);
     }

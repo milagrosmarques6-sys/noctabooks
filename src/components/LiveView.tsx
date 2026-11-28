@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Crown,
@@ -9,26 +9,60 @@ import {
   Radio,
   Send,
   Star,
+  StopCircle,
   Users,
   Video,
 } from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { db } from '../firebase';
 import type { LiveMessage, LiveRoom } from '../types';
+import {
+  COLLECTIONS,
+  emailToDocId,
+  handleFirestoreError,
+  OperationType,
+  stripUndefined,
+} from '../utils/firestoreSync';
 
 interface LiveViewProps {
   rooms: LiveRoom[];
   initialMessages: LiveMessage[];
   userName: string;
+  userEmail?: string;
+  userIsFounder?: boolean;
+  isCreator?: boolean;
   onCreateRoom: (room: LiveRoom) => void;
+  onEndRoom?: (roomId: string) => void;
 }
 
 export const LiveView: React.FC<LiveViewProps> = ({
   rooms,
   initialMessages,
   userName,
+  userEmail = '',
+  userIsFounder = false,
+  isCreator = false,
   onCreateRoom,
+  onEndRoom,
 }) => {
-  const [selectedRoomId, setSelectedRoomId] = useState(rooms[0]?.id ?? '');
+  const activeRooms = useMemo(
+    () =>
+      rooms
+        .filter((r) => r.status !== 'Finalizada')
+        .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)),
+    [rooms],
+  );
+
+  const [selectedRoomId, setSelectedRoomId] = useState(activeRooms[0]?.id ?? '');
   const [messages, setMessages] = useState<LiveMessage[]>(initialMessages);
+  const [liveViewerCount, setLiveViewerCount] = useState<number | null>(null);
   const [inputText, setInputText] = useState('');
   const [isQuestion, setIsQuestion] = useState(false);
   const [hostPreviewOn, setHostPreviewOn] = useState(false);
@@ -41,38 +75,90 @@ export const LiveView: React.FC<LiveViewProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  const activeRoom = rooms.find((r) => r.id === selectedRoomId) ?? rooms[0];
+  // Keep selectedRoomId synced when rooms arrive/change from Firestore onSnapshot
+  useEffect(() => {
+    if (activeRooms.length === 0) {
+      setSelectedRoomId('');
+      return;
+    }
+    if (!selectedRoomId || !activeRooms.some((r) => r.id === selectedRoomId)) {
+      setSelectedRoomId(activeRooms[0].id);
+    }
+  }, [activeRooms, selectedRoomId]);
+
+  const activeRoom = activeRooms.find((r) => r.id === selectedRoomId) ?? activeRooms[0];
   const roomMessages = messages.filter((m) => m.roomId === activeRoom?.id);
   const highlightedQuestions = roomMessages.filter((m) => m.isHighlighted);
   const questionQueue = roomMessages.filter((m) => m.isQuestion);
 
-  // Connect to SSE stream for live chat updates
+  const viewerDocId = useMemo(
+    () =>
+      userEmail.trim()
+        ? emailToDocId(userEmail)
+        : `guest_${userName.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 24) || 'anon'}`,
+    [userEmail, userName],
+  );
+
+  // Real-time Firestore onSnapshot listener for live room messages & viewer presence
   useEffect(() => {
-    if (!activeRoom) return;
-    let es: EventSource | null = null;
-    try {
-      es = new EventSource(`/api/live/${activeRoom.id}/stream`);
-      es.addEventListener('message', (ev) => {
-        const incoming = JSON.parse(ev.data) as LiveMessage;
-        setMessages((prev) =>
-          prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming],
-        );
-      });
-      es.addEventListener('highlight', (ev) => {
-        const payload = JSON.parse(ev.data) as { messageId: string; isHighlighted: boolean };
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === payload.messageId ? { ...m, isHighlighted: payload.isHighlighted } : m,
-          ),
-        );
-      });
-    } catch {
-      // Offline fallback keeps local state
+    if (!activeRoom?.id) {
+      setMessages([]);
+      setLiveViewerCount(null);
+      return;
     }
+
+    const roomId = activeRoom.id;
+    const messagesPath = `${COLLECTIONS.LIVE_ROOMS}/${roomId}/messages`;
+    const viewersPath = `${COLLECTIONS.LIVE_ROOMS}/${roomId}/viewers`;
+
+    const unsubMessages = onSnapshot(
+      collection(db, COLLECTIONS.LIVE_ROOMS, roomId, 'messages'),
+      (snapshot) => {
+        const synced: LiveMessage[] = [];
+        snapshot.forEach((docSnap) => {
+          synced.push(docSnap.data() as LiveMessage);
+        });
+        synced.sort((a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0));
+        setMessages(synced);
+      },
+      (err) => {
+        setErrorMsg('No se pudo sincronizar el chat en vivo con Firestore.');
+        try {
+          handleFirestoreError(err, OperationType.LIST, messagesPath);
+        } catch {
+          // Diagnostic logged
+        }
+      },
+    );
+
+    const viewerRef = doc(db, COLLECTIONS.LIVE_ROOMS, roomId, 'viewers', viewerDocId);
+    setDoc(viewerRef, {
+      name: userName,
+      joinedAt: Date.now(),
+    }).catch(() => {});
+
+    const unsubViewers = onSnapshot(
+      collection(db, COLLECTIONS.LIVE_ROOMS, roomId, 'viewers'),
+      (snapshot) => {
+        const count = Math.max(1, snapshot.size);
+        setLiveViewerCount(count);
+        updateDoc(doc(db, COLLECTIONS.LIVE_ROOMS, roomId), { viewersCount: count }).catch(() => {});
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, viewersPath);
+        } catch {
+          // Diagnostic logged
+        }
+      },
+    );
+
     return () => {
-      es?.close();
+      unsubMessages();
+      unsubViewers();
+      deleteDoc(viewerRef).catch(() => {});
     };
-  }, [activeRoom?.id]);
+  }, [activeRoom?.id, viewerDocId, userName]);
 
   // Host camera/audio preview
   useEffect(() => {
@@ -96,7 +182,9 @@ export const LiveView: React.FC<LiveViewProps> = ({
       })
       .catch(() => {
         setHostPreviewOn(false);
-        setErrorMsg('No se detectó cámara o permiso de micrófono; podés transmitir en modo sala de texto/audio.');
+        setErrorMsg(
+          'No se detectó cámara o permiso de micrófono; podés transmitir en modo sala de texto/audio.',
+        );
       });
     return () => {
       mounted = false;
@@ -108,34 +196,42 @@ export const LiveView: React.FC<LiveViewProps> = ({
     e.preventDefault();
     if (!inputText.trim() || !activeRoom) return;
     setErrorMsg(null);
-    const localMsg: LiveMessage = {
-      id: `lmsg_${Date.now()}`,
+    const nowMs = Date.now();
+    const msgId = `lmsg_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+    const newMsg: LiveMessage = {
+      id: msgId,
       roomId: activeRoom.id,
       authorName: userName,
+      authorBadge: userIsFounder ? 'Autor/a Fundador/a' : undefined,
       text: inputText.trim(),
       isQuestion,
       isHighlighted: false,
-      createdAt: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }),
+      createdAt: new Date(nowMs).toLocaleTimeString('es-ES', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+      createdAtMs: nowMs,
     };
-    setMessages((prev) => [...prev, localMsg]);
     setInputText('');
 
+    const path = `${COLLECTIONS.LIVE_ROOMS}/${activeRoom.id}/messages/${msgId}`;
     try {
-      await fetch(`/api/live/${activeRoom.id}/message`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          authorName: userName,
-          text: localMsg.text,
-          isQuestion,
-        }),
-      });
-    } catch {
-      // Kept in local state if offline
+      await setDoc(
+        doc(db, COLLECTIONS.LIVE_ROOMS, activeRoom.id, 'messages', msgId),
+        stripUndefined(newMsg),
+      );
+    } catch (err) {
+      setErrorMsg('No se pudo enviar el mensaje a la sala en vivo.');
+      try {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      } catch {
+        // Diagnostic logged
+      }
     }
   };
 
   const toggleHighlightQuestion = async (msgId: string) => {
+    if (!activeRoom) return;
     const target = messages.find((m) => m.id === msgId);
     if (!target) return;
     if (!target.isHighlighted && highlightedQuestions.length >= 30) {
@@ -143,18 +239,30 @@ export const LiveView: React.FC<LiveViewProps> = ({
       return;
     }
     setErrorMsg(null);
-    setMessages((prev) =>
-      prev.map((m) => (m.id === msgId ? { ...m, isHighlighted: !m.isHighlighted } : m)),
-    );
+    const nextHighlighted = !target.isHighlighted;
+    const path = `${COLLECTIONS.LIVE_ROOMS}/${activeRoom.id}/messages/${msgId}`;
     try {
-      await fetch(`/api/live/${activeRoom.id}/highlight`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messageId: msgId }),
+      await updateDoc(doc(db, COLLECTIONS.LIVE_ROOMS, activeRoom.id, 'messages', msgId), {
+        isHighlighted: nextHighlighted,
       });
-    } catch {
-      // Synced locally
+    } catch (err) {
+      setErrorMsg('No se pudo actualizar la pregunta destacada.');
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // Diagnostic logged
+      }
     }
+  };
+
+  const canManageRoom = (room: LiveRoom) => {
+    const cleanUserEmail = userEmail.trim().toLowerCase();
+    const cleanHostEmail = (room.hostEmail || '').trim().toLowerCase();
+    return (
+      isCreator ||
+      (cleanUserEmail !== '' && cleanHostEmail !== '' && cleanUserEmail === cleanHostEmail) ||
+      room.hostName.trim().toLowerCase() === userName.trim().toLowerCase()
+    );
   };
 
   return (
@@ -162,7 +270,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-xs tracking-widest uppercase text-[#D4AF37] mb-1">
-            Transmisiones y Club de Fans
+            Transmisiones en Tiempo Real · Club de Fans
           </p>
           <h2 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5EFE6]">
             Salas En Vivo
@@ -182,16 +290,19 @@ export const LiveView: React.FC<LiveViewProps> = ({
           onSubmit={(e) => {
             e.preventDefault();
             if (!newTitle.trim()) return;
+            const nowMs = Date.now();
             const created: LiveRoom = {
-              id: `room_${Date.now()}`,
+              id: `room_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
               title: newTitle.trim(),
               hostName: userName,
-              hostIsFounder: false,
+              hostEmail: userEmail.trim().toLowerCase() || undefined,
+              hostIsFounder: userIsFounder,
               mode: newMode,
               privacy: newPrivacy,
               status: 'En Vivo',
               viewersCount: 1,
               topic: 'Conversación abierta con lectores y lectoras en tiempo real.',
+              createdAtMs: nowMs,
             };
             onCreateRoom(created);
             setSelectedRoomId(created.id);
@@ -232,7 +343,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
       )}
 
       {/* Room Switcher */}
-      {rooms.length === 0 ? (
+      {activeRooms.length === 0 ? (
         <div className="rounded-2xl border border-[#D4AF37]/35 bg-[#140F11] p-10 text-center space-y-3">
           <Radio className="w-8 h-8 text-[#D4AF37] mx-auto" />
           <p className="font-mono-tabular text-xs uppercase tracking-widest text-[#D4AF37]">
@@ -242,7 +353,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
             Inaugurá el primer Vivo literario de Noctabooks
           </h3>
           <p className="text-xs leading-relaxed text-[#C9BFAF] max-w-lg mx-auto">
-            Aún no hay transmisiones programadas. Invitamos a los primeros Escritores y Escritoras Fundadores a abrir una sala en vivo para conversar con sus lectores y lectoras y leer adelantos en directo.
+            Aún no hay transmisiones activas. Cuando alguien inicie un vivo desde cualquier teléfono, aparecerá aquí al instante para toda la comunidad.
           </p>
           <div>
             <button
@@ -257,8 +368,10 @@ export const LiveView: React.FC<LiveViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {rooms.map((room) => {
+          {activeRooms.map((room) => {
             const active = activeRoom?.id === room.id;
+            const displayedViewers =
+              active && liveViewerCount !== null ? liveViewerCount : room.viewersCount;
             return (
               <button
                 key={room.id}
@@ -271,11 +384,17 @@ export const LiveView: React.FC<LiveViewProps> = ({
               >
                 <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[#D4AF37]">
-                    {room.mode === 'Video' ? <Video className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                    {room.mode === 'Video' ? (
+                      <Video className="w-3.5 h-3.5" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5" />
+                    )}
                     {room.status} · {room.mode}
                   </span>
                   <span className="inline-flex items-center gap-1 text-[#C9BFAF]">
-                    {room.privacy === 'Club de Fans' && <Lock className="w-3 h-3 text-[#D4AF37]" />}
+                    {room.privacy === 'Club de Fans' && (
+                      <Lock className="w-3 h-3 text-[#D4AF37]" />
+                    )}
                     {room.privacy}
                   </span>
                 </div>
@@ -287,7 +406,7 @@ export const LiveView: React.FC<LiveViewProps> = ({
                   </span>
                   <span className="font-mono-tabular inline-flex items-center gap-1">
                     <Users className="w-3.5 h-3.5 text-[#D4AF37]" />
-                    {room.viewersCount}
+                    {displayedViewers}
                   </span>
                 </div>
               </button>
@@ -315,17 +434,32 @@ export const LiveView: React.FC<LiveViewProps> = ({
                     <div className="mx-auto w-14 h-14 rounded-full border border-[#D4AF37]/60 bg-[#5C1624] flex items-center justify-center">
                       <Radio className="w-6 h-6 text-[#D4AF37]" />
                     </div>
-                    <h4 className="font-display text-2xl text-[#F5EFE6]">
-                      {activeRoom.title}
-                    </h4>
+                    <h4 className="font-display text-2xl text-[#F5EFE6]">{activeRoom.title}</h4>
                     <p className="text-xs text-[#C9BFAF]">{activeRoom.topic}</p>
-                    <button
-                      onClick={() => setHostPreviewOn(!hostPreviewOn)}
-                      className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B090A]"
-                    >
-                      <Camera className="w-4 h-4" />
-                      <span>{hostPreviewOn ? 'Detener transmisión local' : 'Activar cámara / micrófono'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        onClick={() => setHostPreviewOn(!hostPreviewOn)}
+                        className="inline-flex items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#0B090A]"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>
+                          {hostPreviewOn ? 'Detener transmisión local' : 'Activar cámara / micrófono'}
+                        </span>
+                      </button>
+                      {canManageRoom(activeRoom) && onEndRoom && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHostPreviewOn(false);
+                            onEndRoom(activeRoom.id);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-900/50"
+                        >
+                          <StopCircle className="w-4 h-4" />
+                          <span>Finalizar vivo</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -389,49 +523,60 @@ export const LiveView: React.FC<LiveViewProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-              {roomMessages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`rounded-xl border p-3 ${
-                    msg.isQuestion
-                      ? 'border-[#5C1624] bg-[#1B0C10]'
-                      : 'border-[#251116] bg-[#0B090A]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-xs font-semibold text-[#D4AF37]">
-                      {msg.authorName}
-                      {msg.authorBadge && (
-                        <span className="ml-1.5 text-[10px] text-[#C9BFAF]">
-                          · {msg.authorBadge}
-                        </span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] text-[#8D7D72] font-mono-tabular">
-                        {msg.createdAt}
+              {roomMessages.length === 0 ? (
+                <p className="text-xs text-[#8D7D72] text-center py-8">
+                  Todavía no hay mensajes en esta sala. ¡Escribí el primero!
+                </p>
+              ) : (
+                roomMessages.map((msg) => (
+                  <div
+                    key={msg.id}
+                    className={`rounded-xl border p-3 ${
+                      msg.isQuestion
+                        ? 'border-[#5C1624] bg-[#1B0C10]'
+                        : 'border-[#251116] bg-[#0B090A]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-xs font-semibold text-[#D4AF37]">
+                        {msg.authorName}
+                        {msg.authorBadge && (
+                          <span className="ml-1.5 text-[10px] text-[#C9BFAF]">
+                            · {msg.authorBadge}
+                          </span>
+                        )}
                       </span>
-                      {msg.isQuestion && (
-                        <button
-                          onClick={() => toggleHighlightQuestion(msg.id)}
-                          title="Destacar pregunta (máx. 30)"
-                          className={`p-1 rounded ${
-                            msg.isHighlighted
-                              ? 'text-[#D4AF37]'
-                              : 'text-[#8D7D72] hover:text-[#D4AF37]'
-                          }`}
-                        >
-                          <Star className={`w-3.5 h-3.5 ${msg.isHighlighted ? 'fill-[#D4AF37]' : ''}`} />
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] text-[#8D7D72] font-mono-tabular">
+                          {msg.createdAt}
+                        </span>
+                        {msg.isQuestion && (
+                          <button
+                            onClick={() => toggleHighlightQuestion(msg.id)}
+                            title="Destacar pregunta (máx. 30)"
+                            className={`p-1 rounded ${
+                              msg.isHighlighted
+                                ? 'text-[#D4AF37]'
+                                : 'text-[#8D7D72] hover:text-[#D4AF37]'
+                            }`}
+                          >
+                            <Star
+                              className={`w-3.5 h-3.5 ${msg.isHighlighted ? 'fill-[#D4AF37]' : ''}`}
+                            />
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    <p className="text-xs text-[#F5EFE6] leading-relaxed">{msg.text}</p>
                   </div>
-                  <p className="text-xs text-[#F5EFE6] leading-relaxed">{msg.text}</p>
-                </div>
-              ))}
+                ))
+              )}
             </div>
 
-            <form onSubmit={handleSendMessage} className="p-3 border-t border-[#3B161E] bg-[#0B090A] space-y-2">
+            <form
+              onSubmit={handleSendMessage}
+              className="p-3 border-t border-[#3B161E] bg-[#0B090A] space-y-2"
+            >
               <label className="flex items-center gap-2 text-xs text-[#C9BFAF] cursor-pointer">
                 <input
                   type="checkbox"
