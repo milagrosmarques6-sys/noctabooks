@@ -2613,6 +2613,7 @@ export default function App() {
         {activeNav === 'envivo' && isAuthenticated && (
           <LiveView
             rooms={liveRooms}
+            novels={novels}
             initialMessages={INITIAL_LIVE_MESSAGES}
             userName={user.name}
             userEmail={user.email}

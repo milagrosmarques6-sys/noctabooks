@@ -324,3 +324,54 @@ export async function clearCloudCollections(collectionNames: string[]): Promise<
     }
   }
 }
+
+async function deleteSubcollectionDocs(pathSegments: string[]): Promise<void> {
+  const [first, ...rest] = pathSegments;
+  const colRef = collection(db, first, ...rest);
+  const snap = await getDocs(colRef);
+  if (snap.empty) return;
+  let batch = writeBatch(db);
+  let ops = 0;
+  for (const d of snap.docs) {
+    batch.delete(d.ref);
+    ops++;
+    if (ops >= 400) {
+      await batch.commit();
+      batch = writeBatch(db);
+      ops = 0;
+    }
+  }
+  if (ops > 0) {
+    await batch.commit();
+  }
+}
+
+export async function cleanupLiveRoomInFirestore(roomId: string): Promise<void> {
+  try {
+    const signalingSnap = await getDocs(
+      collection(db, COLLECTIONS.LIVE_ROOMS, roomId, 'signaling'),
+    );
+    for (const sigDoc of signalingSnap.docs) {
+      await deleteSubcollectionDocs([
+        COLLECTIONS.LIVE_ROOMS,
+        roomId,
+        'signaling',
+        sigDoc.id,
+        'hostCandidates',
+      ]).catch(() => {});
+      await deleteSubcollectionDocs([
+        COLLECTIONS.LIVE_ROOMS,
+        roomId,
+        'signaling',
+        sigDoc.id,
+        'viewerCandidates',
+      ]).catch(() => {});
+      await deleteDoc(sigDoc.ref).catch(() => {});
+    }
+    await deleteSubcollectionDocs([COLLECTIONS.LIVE_ROOMS, roomId, 'viewers']).catch(() => {});
+    await deleteSubcollectionDocs([COLLECTIONS.LIVE_ROOMS, roomId, 'messages']).catch(() => {});
+  } catch {
+    // Non-blocking cleanup
+  }
+}
+

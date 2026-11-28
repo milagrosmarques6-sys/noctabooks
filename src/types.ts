@@ -372,6 +372,7 @@ export interface WritingProject {
 export interface LiveRoom {
   id: string;
   title: string;
+  bookTitle?: string;
   hostName: string;
   hostEmail?: string;
   hostIsFounder: boolean;
