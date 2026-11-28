@@ -15,7 +15,9 @@ import {
   Flag,
   GitFork,
   Headphones,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Moon,
   Music2,
   NotebookPen,
@@ -125,11 +127,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onReportChapter,
 }) => {
   const [chapterIndex, setChapterIndex] = useState(
-    savedBookmark && savedBookmark.novelId === novel.id
-      ? Math.min(savedBookmark.chapterIndex, Math.max(0, novel.chapters.length - 1))
-      : initialChapterIndex,
+    Math.min(initialChapterIndex, Math.max(0, novel.chapters.length - 1)),
   );
   const [marathonMode, setMarathonMode] = useState(false);
+  const [immersiveMode, setImmersiveMode] = useState(false);
+  const [chapterTransitioning, setChapterTransitioning] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showNotebook, setShowNotebook] = useState(false);
   const [noSpoilersMode, setNoSpoilersMode] = useState(true);
@@ -212,8 +214,57 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [generatingQuoteImg, setGeneratingQuoteImg] = useState(false);
   const quoteCardRef = useRef<HTMLDivElement>(null);
+  const immersiveScrollRef = useRef<HTMLDivElement>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const enteredNativeFullscreenRef = useRef(false);
   const restoredScrollRef = useRef(false);
   const copyToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const toggleImmersiveMode = (nextState?: boolean) => {
+    const target = typeof nextState === 'boolean' ? nextState : !immersiveMode;
+    setImmersiveMode(target);
+    if (target) {
+      setShowSettings(false);
+      setShowAmbientMenu(false);
+      setShowNightLightMenu(false);
+      try {
+        if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+          document.documentElement
+            .requestFullscreen()
+            .then(() => {
+              enteredNativeFullscreenRef.current = true;
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Fullscreen API optional in embedded frames
+      }
+    } else {
+      enteredNativeFullscreenRef.current = false;
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // Ignore fullscreen exit errors
+      }
+    }
+  };
+
+  const smoothSwitchChapter = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(novel.chapters.length - 1, nextIdx));
+    if (clamped === chapterIndex) return;
+    setChapterTransitioning(true);
+    setTimeout(() => {
+      setChapterIndex(clamped);
+      if (immersiveScrollRef.current) {
+        immersiveScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      setTimeout(() => setChapterTransitioning(false), 120);
+    }, 150);
+  };
 
   const showCopyGuardNotice = (msg: string) => {
     setCopyGuardToast(msg);
@@ -290,28 +341,63 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
   }, [chapterIndex, novel.id]);
 
-  // Ambient sound cleanup on unmount + Ctrl/Cmd+A protection inside reader
+  // Ambient sound cleanup on unmount only
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
-        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-        if (tag === 'input' || tag === 'textarea') return;
-        e.preventDefault();
-        showCopyGuardNotice(
-          'Selección total deshabilitada para proteger los derechos de autor. Podés seleccionar frases cortas para subrayar o crear tarjetas de cita.',
-        );
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       if (copyToastTimerRef.current) clearTimeout(copyToastTimerRef.current);
       ambientAudio.stop();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      } catch {
+        // ignore fullscreen cleanup errors
+      }
     };
   }, []);
+
+  // Ctrl/Cmd+A protection + Escape/smooth advance + fullscreenchange sync
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isInput = tag === 'input' || tag === 'textarea';
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (isInput) return;
+        e.preventDefault();
+        showCopyGuardNotice(
+          'Selección total deshabilitada para proteger los derechos de autor. Podés seleccionar frases cortas para subrayar o crear tarjetas de cita.',
+        );
+        return;
+      }
+      if (e.key === 'Escape' && immersiveMode) {
+        toggleImmersiveMode(false);
+      } else if (
+        immersiveMode &&
+        !isInput &&
+        (e.key === ' ' || e.key === 'PageDown') &&
+        immersiveScrollRef.current
+      ) {
+        e.preventDefault();
+        const el = immersiveScrollRef.current;
+        el.scrollBy({ top: Math.round(el.clientHeight * 0.8), behavior: 'smooth' });
+      }
+    };
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement && enteredNativeFullscreenRef.current) {
+        enteredNativeFullscreenRef.current = false;
+        setImmersiveMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+    };
+  }, [immersiveMode]);
 
   // Load device SpeechSynthesis voices
   useEffect(() => {
@@ -528,7 +614,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         chapterIndex: resolvedChapterIndex >= 0 ? resolvedChapterIndex : chapterIndex,
         chapterId: cId,
         paragraphIndex: pIdx,
-        scrollY: window.scrollY,
+        scrollY: immersiveMode && immersiveScrollRef.current ? immersiveScrollRef.current.scrollTop : window.scrollY,
         excerpt: excerptText,
         updatedAt: new Date().toISOString(),
       });
@@ -546,7 +632,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       captureBookmark();
     };
 
+    const scrollContainer = immersiveScrollRef.current;
     window.addEventListener('scroll', onScroll, { passive: true });
+    scrollContainer?.addEventListener('scroll', onScroll, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityOrUnload);
     window.addEventListener('beforeunload', onVisibilityOrUnload);
 
@@ -554,10 +642,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (throttleTimer) clearTimeout(throttleTimer);
       captureBookmark();
       window.removeEventListener('scroll', onScroll);
+      scrollContainer?.removeEventListener('scroll', onScroll);
       document.removeEventListener('visibilitychange', onVisibilityOrUnload);
       window.removeEventListener('beforeunload', onVisibilityOrUnload);
     };
-  }, [novel.id, novel.chapters, chapterIndex, activeChapter?.id, onSaveBookmark]);
+  }, [novel.id, novel.chapters, chapterIndex, activeChapter?.id, onSaveBookmark, immersiveMode]);
 
   const handleTextSelection = () => {
     const sel = window.getSelection();
@@ -813,7 +902,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     : allParagraphComments;
 
   return (
-    <div className={`min-h-screen ${themeClass} transition-colors duration-300 pb-24 relative`}>
+    <div
+      ref={immersiveScrollRef}
+      className={`${
+        immersiveMode
+          ? 'fixed inset-0 z-[70] overflow-y-auto scroll-smooth overscroll-y-contain pb-20'
+          : 'min-h-screen pb-24 relative'
+      } ${themeClass} transition-colors duration-300`}
+    >
       {/* Capa CSS de Filtro de Luz Roja (Modo Lectura Nocturna) */}
       {nightRedLightEnabled && (
         <div
@@ -824,7 +920,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         />
       )}
 
-      {/* Sticky Compact Reader Header */}
+      {/* Control discreto flotante para salir de Modo Inmersivo */}
+      {immersiveMode && (
+        <button
+          type="button"
+          onClick={() => toggleImmersiveMode(false)}
+          className="fixed top-4 right-4 z-[80] min-h-[44px] flex items-center gap-1.5 rounded-full border border-[#D4AF37]/40 bg-[#0B090A]/75 backdrop-blur-md px-3.5 py-2 text-xs font-medium text-[#E3D8CA] opacity-70 hover:opacity-100 hover:border-[#D4AF37] hover:text-[#D4AF37] focus-visible:opacity-100 transition-opacity shadow-lg whitespace-nowrap"
+          aria-label="Salir de Modo Inmersivo"
+          title="Salir de Modo Inmersivo (Esc)"
+        >
+          <Minimize2 className="w-3.5 h-3.5 text-[#D4AF37]" />
+          <span>Salir</span>
+        </button>
+      )}
+
+      {/* Sticky Compact Reader Header (oculto en Modo Inmersivo) */}
+      {!immersiveMode && (
       <header className="sticky top-0 z-40 border-b border-[#3B161E] bg-[#0B090A]/95 backdrop-blur-md text-[#F5EFE6]">
         <div className="max-w-6xl mx-auto px-4 min-h-14 py-1.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1133,6 +1244,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               Maratón
             </button>
 
+            <button
+              type="button"
+              onClick={() => toggleImmersiveMode(true)}
+              aria-pressed={immersiveMode}
+              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium border border-[#3B161E] bg-[#140F11] text-[#D4AF37] hover:border-[#D4AF37] transition-colors whitespace-nowrap"
+              title="Activar Modo Inmersivo a pantalla completa"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Modo Inmersivo</span>
+            </button>
+
             {novel.characters.length > 0 && (
               <button
                 onClick={() => onOpenCharacterStudio(novel.id)}
@@ -1335,6 +1457,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         )}
       </header>
+      )}
 
       {/* Auto-bookmark restored notification */}
       {bookmarkToast && (
@@ -1356,9 +1479,36 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Main Reading Canvas (protected against right-click & bulk copying) */}
       <main
-        className="max-w-2xl mx-auto px-5 sm:px-8 pt-10 space-y-14"
+        className={`max-w-2xl mx-auto px-5 sm:px-8 ${
+          immersiveMode ? 'pt-14 sm:pt-16 pb-16' : 'pt-10'
+        } space-y-14 transition-opacity duration-200 ${
+          chapterTransitioning ? 'opacity-40' : 'opacity-100'
+        }`}
         onMouseUp={handleTextSelection}
-        onTouchEnd={handleTextSelection}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (t) {
+            touchStartRef.current = { x: t.clientX, y: t.clientY };
+          }
+        }}
+        onTouchEnd={(e) => {
+          if (immersiveMode && touchStartRef.current && !marathonMode && novel.chapters.length > 1) {
+            const t = e.changedTouches[0];
+            if (t) {
+              const dx = t.clientX - touchStartRef.current.x;
+              const dy = t.clientY - touchStartRef.current.y;
+              if (Math.abs(dx) > 65 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+                if (dx < 0 && chapterIndex < novel.chapters.length - 1) {
+                  smoothSwitchChapter(chapterIndex + 1);
+                } else if (dx > 0 && chapterIndex > 0) {
+                  smoothSwitchChapter(chapterIndex - 1);
+                }
+              }
+            }
+          }
+          touchStartRef.current = null;
+          handleTextSelection();
+        }}
         onCopy={handleReaderCopy}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1407,9 +1557,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 </div>
               )}
 
-              <p className={`text-xs mt-2 ${isLightPaper ? 'text-stone-600' : 'text-[#A89A8E]'}`}>
-                Tocá cualquier párrafo para abrir comentarios{novel.glossary && novel.glossary.length > 0 ? ', o tocá las palabras subrayadas para abrir el glosario flotante' : ''}.
-              </p>
+              {!immersiveMode && (
+                <p className={`text-xs mt-2 ${isLightPaper ? 'text-stone-600' : 'text-[#A89A8E]'}`}>
+                  Tocá cualquier párrafo para abrir comentarios{novel.glossary && novel.glossary.length > 0 ? ', o tocá las palabras subrayadas para abrir el glosario flotante' : ''}.
+                </p>
+              )}
             </div>
 
             <div className={`space-y-6 ${fontClass}`} style={{ fontSize: `${fontSize}px`, lineHeight }}>
@@ -1594,8 +1746,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </article>
         ))}
 
-        {/* Navegación de capítulos cuando no está en Modo Maratón */}
-        {!marathonMode && novel.chapters.length > 1 && (
+        {/* Navegación de capítulos y progreso (oculta en Modo Inmersivo) */}
+        {!immersiveMode && !marathonMode && novel.chapters.length > 1 && (
           <div className="flex items-center justify-between gap-4 pt-6 border-t border-[#3B161E]">
             <button
               disabled={chapterIndex === 0}
@@ -1627,7 +1779,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           </div>
         )}
 
-        {/* Fin de capítulo / obra: Reseña rápida sin spoilers + Vibras */}
+        {/* Deslizamiento suave al final del capítulo en Modo Inmersivo */}
+        {immersiveMode && !marathonMode && chapterIndex < novel.chapters.length - 1 && (
+          <div className="pt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={() => smoothSwitchChapter(chapterIndex + 1)}
+              className={`min-h-[44px] inline-flex items-center gap-2 rounded-full border px-5 py-2.5 text-xs font-medium transition-opacity opacity-75 hover:opacity-100 ${
+                isLightPaper
+                  ? 'border-[#C9BCAA] bg-[#EBE1CC]/70 text-[#231B16]'
+                  : 'border-[#3B161E] bg-[#140F11]/70 text-[#D4AF37]'
+              }`}
+            >
+              <span>Deslizar o tocar para avanzar al siguiente capítulo</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Fin de capítulo / obra: Reseña rápida sin spoilers + Vibras (oculta en Modo Inmersivo) */}
+        {!immersiveMode && (
         <section
           className={`rounded-2xl border p-5 flex flex-wrap items-center justify-between gap-4 ${
             isLightPaper
@@ -1655,6 +1826,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <span>Reseñar y etiquetar Vibras ({reviewsCount})</span>
           </button>
         </section>
+        )}
       </main>
 
       {/* Libreta Privada por Novela (Drawer lateral) */}

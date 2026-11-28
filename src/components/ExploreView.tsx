@@ -76,6 +76,16 @@ interface ExploreViewProps {
   onReportNovel: (novelId: string, novelTitle: string) => void;
   onApplyFounder: (pitch: string, sampleTitle: string) => void;
   onGoToWrite?: () => void;
+  searchQuery?: string;
+  onSearchChange?: (query: string) => void;
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
 }
 
 export const ExploreView: React.FC<ExploreViewProps> = ({
@@ -103,8 +113,18 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   onReportNovel,
   onApplyFounder,
   onGoToWrite,
+  searchQuery,
+  onSearchChange,
 }) => {
-  const [search, setSearch] = useState('');
+  const [internalSearch, setInternalSearch] = useState('');
+  const search = searchQuery !== undefined ? searchQuery : internalSearch;
+  const setSearch = (nextValue: string) => {
+    if (onSearchChange) {
+      onSearchChange(nextValue);
+    } else {
+      setInternalSearch(nextValue);
+    }
+  };
   const [selectedCategory, setSelectedCategory] = useState<NovelCategory>('Todas');
   const [awardPeriod, setAwardPeriod] = useState<'mensual' | 'anual'>('mensual');
   const [awardGenre, setAwardGenre] = useState<Exclude<NovelCategory, 'Todas'>>('Dark Romance');
@@ -189,18 +209,16 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   }, [visibleNovels]);
 
   const filteredNovels = useMemo(() => {
+    const q = normalizeSearchText(search);
     const list = visibleNovels.filter((n) => {
       const matchesCat =
         selectedCategory === 'Todas' ||
         (selectedCategory === '+18' ? n.isAdult : n.category === selectedCategory);
-      const q = search.trim().toLowerCase();
       const matchesSearch =
         !q ||
-        n.title.toLowerCase().includes(q) ||
-        n.authorName.toLowerCase().includes(q) ||
-        (n.coAuthorName?.toLowerCase().includes(q) ?? false) ||
-        (n.tropes?.some((t) => t.toLowerCase().includes(q)) ?? false) ||
-        n.synopsis.toLowerCase().includes(q);
+        normalizeSearchText(n.title).includes(q) ||
+        normalizeSearchText(n.authorName).includes(q) ||
+        (n.coAuthorName ? normalizeSearchText(n.coAuthorName).includes(q) : false);
       return matchesCat && matchesSearch;
     });
     return [...list].sort((a, b) => Number(Boolean(b.isFeatured)) - Number(Boolean(a.isFeatured)));
@@ -280,7 +298,8 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar título, autor/a, trope o trama..."
+              placeholder="Buscar por título o autor/a..."
+              aria-label="Buscar novelas por título o autor"
               className="w-full rounded-xl border border-[#3B161E] bg-[#140F11] pl-10 pr-10 py-2.5 text-sm text-[#F5EFE6] placeholder-[#7B6D64] focus:border-[#D4AF37] focus:outline-none min-h-[44px]"
             />
             {search.trim().length > 0 && (

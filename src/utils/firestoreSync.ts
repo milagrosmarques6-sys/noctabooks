@@ -6,8 +6,10 @@ import {
   getDocFromServer,
   getDocs,
   onSnapshot,
+  query,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -17,6 +19,7 @@ import type {
   LibraryEntry,
   PlatformConfig,
   ReadingBookmark,
+  ReadingStateRecord,
   ReadingStreakState,
   TextHighlight,
   UserAccount,
@@ -40,6 +43,7 @@ export const COLLECTIONS = {
   USER_NOTIFICATIONS: 'userNotifications',
   CREATOR_NOTIFICATIONS: 'creatorNotifications',
   USER_WORKSPACES: 'userWorkspaces',
+  READING_STATES: 'readingStates',
 } as const;
 
 export enum OperationType {
@@ -374,4 +378,118 @@ export async function cleanupLiveRoomInFirestore(roomId: string): Promise<void> 
     // Non-blocking cleanup
   }
 }
+
+export function computeReadingProgressPercent(
+  chapterIndex: number,
+  totalChapters: number,
+  paragraphIndex?: number,
+  totalParagraphs?: number,
+): number {
+  if (totalChapters <= 0) return 0;
+  const clampedIdx = Math.max(0, Math.min(chapterIndex, totalChapters - 1));
+  const withinChapter =
+    paragraphIndex !== undefined && totalParagraphs && totalParagraphs > 0
+      ? Math.min(1, Math.max(0, (paragraphIndex + 1) / totalParagraphs))
+      : 1;
+  return Math.min(
+    100,
+    Math.max(1, Math.round(((clampedIdx + withinChapter) / totalChapters) * 100)),
+  );
+}
+
+export async function saveReadingState(
+  record: Omit<ReadingStateRecord, 'id'>,
+): Promise<void> {
+  const cleanEmail = record.userEmail.trim().toLowerCase();
+  if (!cleanEmail || !record.novelId) return;
+  const docId = `${emailToDocId(cleanEmail)}__${record.novelId}`;
+  const payload: ReadingStateRecord = {
+    ...record,
+    id: docId,
+    userEmail: cleanEmail,
+  };
+  await saveDocToFirestore(
+    COLLECTIONS.READING_STATES,
+    docId,
+    payload as unknown as Record<string, unknown>,
+  );
+
+  // Keep only the latest 10 reading states per user in Firestore
+  try {
+    const q = query(
+      collection(db, COLLECTIONS.READING_STATES),
+      where('userEmail', '==', cleanEmail),
+    );
+    const snap = await getDocs(q);
+    if (snap.size > 10) {
+      const sorted = snap.docs
+        .map((d) => ({ ref: d.ref, data: d.data() as ReadingStateRecord }))
+        .sort((a, b) => (b.data.lastReadAtMs ?? 0) - (a.data.lastReadAtMs ?? 0));
+      const excess = sorted.slice(10);
+      await Promise.all(excess.map((item) => deleteDoc(item.ref).catch(() => {})));
+    }
+  } catch {
+    // Non-blocking trim
+  }
+}
+
+export async function fetchRecentReadingStates(
+  userEmail: string,
+  maxItems = 10,
+): Promise<ReadingStateRecord[]> {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) return [];
+  const q = query(
+    collection(db, COLLECTIONS.READING_STATES),
+    where('userEmail', '==', cleanEmail),
+  );
+  try {
+    const snap = await getDocs(q);
+    const items: ReadingStateRecord[] = [];
+    snap.forEach((docSnap) => {
+      items.push(docSnap.data() as ReadingStateRecord);
+    });
+    return items
+      .sort((a, b) => (b.lastReadAtMs ?? 0) - (a.lastReadAtMs ?? 0))
+      .slice(0, maxItems);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, COLLECTIONS.READING_STATES);
+  }
+}
+
+export function subscribeToUserReadingStates(
+  userEmail: string,
+  onData: (items: ReadingStateRecord[]) => void,
+  onPermissionError?: (message: string) => void,
+): Unsubscribe {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) {
+    onData([]);
+    return () => {};
+  }
+  const q = query(
+    collection(db, COLLECTIONS.READING_STATES),
+    where('userEmail', '==', cleanEmail),
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: ReadingStateRecord[] = [];
+      snapshot.forEach((docSnap) => {
+        items.push(docSnap.data() as ReadingStateRecord);
+      });
+      items.sort((a, b) => (b.lastReadAtMs ?? 0) - (a.lastReadAtMs ?? 0));
+      onData(items.slice(0, 10));
+    },
+    (error) => {
+      onPermissionError?.(error instanceof Error ? error.message : String(error));
+      try {
+        handleFirestoreError(error, OperationType.LIST, COLLECTIONS.READING_STATES);
+      } catch {
+        // Logged via handleFirestoreError
+      }
+    },
+  );
+}
+
 

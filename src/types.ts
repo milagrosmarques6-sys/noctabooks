@@ -177,6 +177,23 @@ export interface ReadingBookmark {
   updatedAt: string;
 }
 
+export interface ReadingStateRecord {
+  id: string;
+  userEmail: string;
+  novelId: string;
+  novelTitle: string;
+  authorName: string;
+  coverUrl?: string;
+  chapterIndex: number;
+  chapterNumber: number;
+  chapterTitle: string;
+  totalChapters: number;
+  paragraphIndex?: number;
+  progressPercent: number;
+  lastReadAt: string;
+  lastReadAtMs: number;
+}
+
 export type HighlightColor = 'gold' | 'burgundy' | 'mint' | 'sky' | 'pink';
 
 export interface TextHighlight {

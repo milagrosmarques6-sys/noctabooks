@@ -5,16 +5,19 @@ import {
   BookOpen,
   CalendarClock,
   Check,
+  Clock,
   Copy,
   Crown,
   Gift,
   GitFork,
+  History,
   KeyRound,
   LogOut,
   MessageSquare,
   Monitor,
   Moon,
   Palette,
+  Play,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -29,10 +32,16 @@ import type {
   LibraryEntry,
   NotificationPreferences,
   Novel,
+  ReadingStateRecord,
   ReadingStreakState,
   ScheduledRelease,
   UserAccount,
 } from '../types';
+import { resolveSafeCoverUrl } from '../utils/fallbackImages';
+import {
+  fetchRecentReadingStates,
+  subscribeToUserReadingStates,
+} from '../utils/firestoreSync';
 import {
   fetchSubscribedPushDevices,
   removeSubscribedPushDevice,
@@ -50,7 +59,7 @@ interface ProfileViewProps {
   schedule: ScheduledRelease[];
   fanClubPosts: FanClubPost[];
   onUpdateUser: (updated: UserAccount) => void;
-  onOpenReader: (novelId: string) => void;
+  onOpenReader: (novelId: string, chapterIndex?: number) => void;
   onOpenCharacterStudio: (novelId: string) => void;
   onAddFanClubPost: (post: FanClubPost) => void;
   onVoteFanClubPoll: (postId: string, optionId: string) => void;
@@ -96,6 +105,47 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [devicesStatusMsg, setDevicesStatusMsg] = useState<string | null>(null);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [subscribingDevice, setSubscribingDevice] = useState(false);
+  const [recentHistory, setRecentHistory] = useState<ReadingStateRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  const loadRecentHistory = async () => {
+    if (!user.email) {
+      setRecentHistory([]);
+      return;
+    }
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const items = await fetchRecentReadingStates(user.email, 10);
+      setRecentHistory(items);
+    } catch {
+      setHistoryError('No se pudo consultar tu historial reciente en Firestore.');
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!user.email) {
+      setRecentHistory([]);
+      return;
+    }
+    setHistoryLoading(true);
+    setHistoryError(null);
+    const unsub = subscribeToUserReadingStates(
+      user.email,
+      (items) => {
+        setRecentHistory(items.slice(0, 10));
+        setHistoryLoading(false);
+      },
+      () => {
+        setHistoryError('No se pudo leer la colección de estados de lectura en Firestore.');
+        setHistoryLoading(false);
+      },
+    );
+    return () => unsub();
+  }, [user.email]);
 
   const loadPushDevices = async () => {
     if (!user.email) return;
@@ -323,6 +373,130 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </span>
           ))}
         </div>
+      </section>
+
+      {/* Historial Reciente (últimas 10 obras leídas desde Firestore) */}
+      <section
+        aria-label="Historial Reciente"
+        className="rounded-2xl border border-[#3B161E] bg-[#140F11] p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#251116] pb-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#D4AF37]/40 bg-[#5C1624] shrink-0">
+              <History className="w-5 h-5 text-[#D4AF37]" />
+            </div>
+            <div>
+              <p className="text-xs uppercase tracking-widest text-[#D4AF37]">
+                Estados de Lectura · Firestore
+              </p>
+              <h3 className="font-display text-2xl font-semibold text-[#F5EFE6]">
+                Historial Reciente
+              </h3>
+              <p className="text-xs text-[#C9BFAF] mt-0.5 font-mono-tabular">
+                {historyLoading
+                  ? 'Consultando tus lecturas...'
+                  : `${recentHistory.length} de las últimas 10 obras leídas con progreso guardado`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={loadRecentHistory}
+            disabled={historyLoading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#3B161E] bg-[#0B090A] px-3 py-2 text-xs font-medium text-[#C9BFAF] hover:border-[#D4AF37]/50 hover:text-[#F5EFE6] disabled:opacity-50 min-h-[40px] whitespace-nowrap"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 text-[#D4AF37] ${historyLoading ? 'animate-spin' : ''}`}
+            />
+            <span>Actualizar</span>
+          </button>
+        </div>
+
+        {historyError && <p className="text-xs text-red-300">{historyError}</p>}
+
+        {historyLoading && recentHistory.length === 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="h-24 rounded-xl border border-[#251116] bg-[#0B090A] animate-pulse" />
+            <div className="h-24 rounded-xl border border-[#251116] bg-[#0B090A] animate-pulse" />
+          </div>
+        ) : recentHistory.length === 0 ? (
+          <div className="rounded-xl border border-[#251116] bg-[#0B090A] p-6 text-center space-y-2">
+            <BookOpen className="w-6 h-6 text-[#D4AF37] mx-auto opacity-80" />
+            <p className="text-xs text-[#C9BFAF]">
+              Todavía no tenés obras en tu historial reciente. Empezá a leer cualquier novela para guardar tu capítulo y progreso exacto aquí.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            {recentHistory.slice(0, 10).map((item) => {
+              const matchedNovel = publishedNovels.find((n) => n.id === item.novelId);
+              const safeCover = resolveSafeCoverUrl(
+                matchedNovel?.coverUrl || item.coverUrl,
+                item.novelTitle,
+                item.authorName,
+                matchedNovel?.category,
+              );
+              const pct = Math.max(0, Math.min(100, Math.round(item.progressPercent)));
+
+              return (
+                <article
+                  key={item.id}
+                  className="rounded-xl border border-[#2B141A] bg-[#0B090A] p-3.5 flex gap-3.5 items-center hover:border-[#D4AF37]/50 transition-colors"
+                >
+                  <img
+                    src={safeCover}
+                    alt={item.novelTitle}
+                    className="w-14 h-20 rounded-lg object-cover border border-[#3B161E] shrink-0 bg-[#140F11]"
+                  />
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h4 className="font-display text-lg font-semibold text-[#F5EFE6] truncate">
+                          {item.novelTitle}
+                        </h4>
+                        <p className="text-[11px] text-[#C9BFAF] truncate">{item.authorName}</p>
+                      </div>
+                      <span className="font-mono-tabular text-xs font-bold text-[#D4AF37] shrink-0">
+                        {pct}%
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] text-[#E3D8CA] truncate">
+                      Cap. {item.chapterNumber} de {item.totalChapters} · {item.chapterTitle}
+                      {item.paragraphIndex !== undefined
+                        ? ` · Párrafo ${item.paragraphIndex + 1}`
+                        : ''}
+                    </p>
+
+                    <div className="h-1.5 w-full rounded-full bg-[#241015] border border-[#3B161E] overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#8E2438] via-[#D4AF37] to-[#F3D778] transition-all duration-300"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="inline-flex items-center gap-1 text-[10px] text-[#9C8D80] font-mono-tabular">
+                        <Clock className="w-3 h-3 text-[#D4AF37]" />
+                        {item.lastReadAt}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenReader(item.novelId, item.chapterIndex)}
+                        disabled={!matchedNovel}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#D4AF37] px-2.5 py-1 text-[11px] font-semibold text-[#0B090A] hover:bg-[#E0BE4C] disabled:opacity-40"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>{matchedNovel ? 'Continuar' : 'No disponible'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Resumen Anual de Lectura (Recharts) */}

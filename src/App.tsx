@@ -85,10 +85,12 @@ import {
 import {
   clearCloudCollections,
   COLLECTIONS,
+  computeReadingProgressPercent,
   deleteDocFromFirestore,
   emailToDocId,
   type PlatformDocData,
   saveDocToFirestore,
+  saveReadingState,
   saveUserNotifications,
   saveUserWorkspace,
   setFirestoreErrorSessionEmail,
@@ -160,6 +162,7 @@ const GUEST_USER: UserAccount = {
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('inicio');
+  const [exploreSearchQuery, setExploreSearchQuery] = useState('');
   const [sessionEmail, setSessionEmail] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -837,9 +840,57 @@ export default function App() {
     });
   };
 
-  const handleSaveBookmark = useCallback((bm: ReadingBookmark) => {
-    setBookmarks((prev) => ({ ...prev, [bm.novelId]: bm }));
-  }, []);
+  const persistReadingState = useCallback(
+    (targetNovel: Novel, chapterIndex: number, paragraphIndex?: number) => {
+      if (!isAuthenticated || !user.email || targetNovel.chapters.length === 0) return;
+      const clampedIdx = Math.max(0, Math.min(chapterIndex, targetNovel.chapters.length - 1));
+      const ch = targetNovel.chapters[clampedIdx];
+      if (!ch) return;
+      const nowMs = Date.now();
+      const progressPercent = computeReadingProgressPercent(
+        clampedIdx,
+        targetNovel.chapters.length,
+        paragraphIndex,
+        ch.paragraphs.length,
+      );
+      saveReadingState({
+        userEmail: user.email,
+        novelId: targetNovel.id,
+        novelTitle: targetNovel.title,
+        authorName: targetNovel.authorName,
+        coverUrl: targetNovel.coverUrl,
+        chapterIndex: clampedIdx,
+        chapterNumber: ch.number,
+        chapterTitle: ch.title,
+        totalChapters: targetNovel.chapters.length,
+        paragraphIndex,
+        progressPercent,
+        lastReadAt: new Date(nowMs).toLocaleString('es-AR', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        lastReadAtMs: nowMs,
+      }).catch(() => {});
+    },
+    [isAuthenticated, user.email],
+  );
+
+  const handleSaveBookmark = useCallback(
+    (bm: ReadingBookmark) => {
+      setBookmarks((prev) => ({ ...prev, [bm.novelId]: bm }));
+      const targetNovel =
+        readerTarget?.novel.id === bm.novelId
+          ? readerTarget.novel
+          : novels.find((n) => n.id === bm.novelId);
+      if (targetNovel) {
+        persistReadingState(targetNovel, bm.chapterIndex, bm.paragraphIndex);
+      }
+    },
+    [novels, persistReadingState, readerTarget],
+  );
 
   const handleUpdatePrivateNote = useCallback((novelId: string, text: string) => {
     setPrivateNotes((prev) => ({ ...prev, [novelId]: text }));
@@ -2190,6 +2241,7 @@ export default function App() {
       COLLECTIONS.CREATOR_NOTIFICATIONS,
       COLLECTIONS.USER_NOTIFICATIONS,
       COLLECTIONS.USER_WORKSPACES,
+      COLLECTIONS.READING_STATES,
       COLLECTIONS.USERS,
     ])
       .then(() =>
@@ -2255,12 +2307,28 @@ export default function App() {
               document.getElementById('referidos-plus')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
             }, 120);
           }}
-          onChapterProgress={(nId, chNum) =>
+          onChapterProgress={(nId, chNum) => {
             setReadingProgress((prev) => ({
               ...prev,
               [nId]: Math.max(prev[nId] ?? 1, chNum),
-            }))
-          }
+            }));
+            const targetNovel =
+              readerTarget?.novel.id === nId
+                ? readerTarget.novel
+                : novels.find((n) => n.id === nId);
+            if (targetNovel) {
+              const chIdx = Math.max(
+                0,
+                targetNovel.chapters.findIndex((c) => c.number === chNum),
+              );
+              const matchedBm = bookmarks[nId];
+              persistReadingState(
+                targetNovel,
+                chIdx,
+                matchedBm?.chapterIndex === chIdx ? matchedBm.paragraphIndex : undefined,
+              );
+            }
+          }}
           onSaveBookmark={handleSaveBookmark}
           onUpdatePrivateNote={handleUpdatePrivateNote}
           onRecordReadingMinutes={handleRecordReadingMinutes}
@@ -2411,6 +2479,8 @@ export default function App() {
         {activeNav === 'inicio' && (
           <ExploreView
             novels={novels}
+            searchQuery={exploreSearchQuery}
+            onSearchChange={setExploreSearchQuery}
             founders={founders}
             awards={awards}
             downloadedNovelIds={downloadedNovelIds}
@@ -2668,7 +2738,7 @@ export default function App() {
                 ),
               );
             }}
-            onOpenReader={(nId) => handleOpenReader(nId)}
+            onOpenReader={(nId, chIdx) => handleOpenReader(nId, chIdx)}
             onOpenCharacterStudio={(nId) => setStudioNovelId(nId)}
             onAddFanClubPost={(post) => {
               setFanClubPosts((prev) => [post, ...prev]);
