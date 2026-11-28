@@ -1,0 +1,11 @@
+{
+  "name": "Noctabooks",
+  "description": "Crecí leyendo novelas en el celu desde chica y como extrañaba leer tranquila, creé mi propia app literaria 🌙📖     \"Podés subrayar tus frases favoritas y armar al toque la tarjeta para Historias ✨\"       Tiene árbol genealógico de personajes sin spoilers y salas en vivo con autoras\"      1. \n\t• \"Y tu biblioteca ordenada por sagas, notas y resumen anual. Probá gratis la Beta de Noctabooks en el link de mi perfil ❤️\"",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
